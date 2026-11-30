@@ -23,7 +23,8 @@ class SubscriberServiceManager(private val context: Context) {
         Log.d(TAG, "Enqueuing work to refresh subscriber service")
         val workManager = WorkManager.getInstance(context)
         val startServiceRequest = OneTimeWorkRequest.Builder(ServiceStartWorker::class.java).build()
-        workManager.enqueueUniqueWork(WORK_NAME_ONCE, ExistingWorkPolicy.KEEP, startServiceRequest) // Unique avoids races!
+        // Повторный refresh обязан перечитать состояние после уже выполняющегося worker.
+        workManager.enqueueUniqueWork(WORK_NAME_ONCE, ExistingWorkPolicy.APPEND_OR_REPLACE, startServiceRequest)
     }
 
     /**

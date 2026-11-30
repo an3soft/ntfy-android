@@ -28,6 +28,10 @@ class Application : Application() {
         if (repository.getDynamicColorsEnabled()) {
             DynamicColors.applyToActivitiesIfAvailable(this)
         }
+        ioScope.launch {
+            repository.ensureServerProfile(getString(io.heckel.ntfy.R.string.app_base_url))
+            repository.getDefaultBaseUrl()?.takeIf { it.isNotEmpty() }?.let { repository.ensureServerProfile(it) }
+        }
         registerNetworkCallback()
     }
 

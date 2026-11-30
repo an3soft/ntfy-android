@@ -7,41 +7,36 @@ import java.net.ProtocolException
 interface Connection {
     fun start()
     fun close()
+    /** Барьер перед созданием следующего координатора того же сервера. */
+    suspend fun cancelAndJoin() { close() }
 }
 
-/**
- * Exception thrown when the server does not support WebSocket connections.
- * This typically happens when the server returns a non-101 response during the WebSocket upgrade.
- */
+/** Сервер не поддерживает запрошенное обновление соединения до WebSocket. */
 class WebSocketNotSupportedException(
     responseCode: Int,
     responseMessage: String?,
     cause: Throwable? = null
-) : Exception("WebSocket upgrade failed with HTTP $responseCode: $responseMessage", cause)
+) : Exception("Не удалось установить WebSocket, HTTP $responseCode", cause)
 
-
-/**
- * Exception thrown when the server responds with HTTP 401/403
- */
+/** Сервер отказал в доступе; 403 может означать отсутствие прав темы. */
 class NotAuthorizedException(
-    responseCode: Int,
+    val responseCode: Int,
     responseMessage: String?,
     cause: Throwable? = null
-) : Exception("User not authorized, HTTP $responseCode: $responseMessage", cause)
+) : Exception("Сервер отклонил доступ, HTTP $responseCode", cause)
 
-/**
- * Represents a unique connection identifier that changes every time a
- * connection needs to be re-established.
- */
+/** Snapshot конфигурации; изменение адресов или revision пересоздаёт координатор. */
 data class ConnectionId(
     val baseUrl: String,
     val topicsToSubscriptionIds: Map<String, Long>,
     val connectionProtocol: String,
-    val credentialsHash: Int,    // Hash of "username:password" or 0 if no user
-    val headersHash: Int,        // Hash of sorted headers or 0 if none
-    val trustedCertsHash: Int,   // Hash of trusted certificates or 0 if none
-    val clientCertHash: Int,     // Hash of client certificate or 0 if none
-    val connectionForceReconnectVersion: Long   // Incremented to force reconnection for this baseUrl
+    val credentialsHash: Int,
+    val headersHash: Int,
+    val trustedCertsHash: Int,
+    val clientCertHash: Int,
+    val connectionForceReconnectVersion: Long,
+    val endpoints: List<String> = listOf(baseUrl),
+    val configRevision: Long = 0
 )
 
 fun isResponseCode(response: okhttp3.Response?, vararg codes: Int): Boolean {
@@ -49,24 +44,13 @@ fun isResponseCode(response: okhttp3.Response?, vararg codes: Int): Boolean {
     return responseCode in codes
 }
 
-/**
- * Returns true if the exception indicates the connection was broken normally
- * (e.g., server closed connection). These errors should not be shown to the user.
- */
+/** Штатный обрыв потока не требует отдельного предупреждения пользователю. */
 fun isConnectionBrokenException(t: Throwable): Boolean {
     return t.hasCause<EOFException>() || t.hasCause<StreamResetException>()
 }
 
-/**
- * ProtocolException is thrown by the OkHttp library when the WebSocket handshake fails.
- */
-fun isProtocolException(t: Throwable): Boolean {
-    return t.hasCause<ProtocolException>()
-}
+fun isProtocolException(t: Throwable): Boolean = t.hasCause<ProtocolException>()
 
-/**
- * Checks if the throwable or any of its causes is of the specified type.
- */
 inline fun <reified T : Throwable> Throwable.hasCause(): Boolean {
     var current: Throwable? = this
     while (current != null) {

@@ -1,99 +1,63 @@
 package io.heckel.ntfy.service
 
-import io.heckel.ntfy.db.ConnectionState
-import io.heckel.ntfy.db.Notification
-import io.heckel.ntfy.db.Repository
-import io.heckel.ntfy.db.Subscription
+import io.heckel.ntfy.db.CustomHeader
 import io.heckel.ntfy.db.User
-import io.heckel.ntfy.msg.ApiService
-import io.heckel.ntfy.msg.NotificationParser
-import io.heckel.ntfy.util.Log
-import io.heckel.ntfy.util.topicUrl
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
+import io.heckel.ntfy.util.HttpUtil
+import io.heckel.ntfy.util.topicUrlJson
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import okhttp3.Call
+import okhttp3.OkHttpClient
+import java.io.EOFException
 
+/** JSON-транспорт одной попытки без собственных повторов. */
 class JsonConnection(
-    private val connectionId: ConnectionId,
-    private val repository: Repository,
-    private val api: ApiService,
+    private val endpoint: String,
+    private val topics: String,
+    private val since: String,
+    private val httpClient: OkHttpClient,
     private val user: User?,
-    private val connectionDetailsListener: (String, ConnectionState, Throwable?, Long) -> Unit,
-    private val notificationListener: (Subscription, Notification) -> Unit,
-    private val serviceActive: () -> Boolean
-) : Connection {
-    private val baseUrl = connectionId.baseUrl
-    private val topicsToSubscriptionIds = connectionId.topicsToSubscriptionIds
-    private val topicsStr = topicsToSubscriptionIds.keys.joinToString(separator = ",")
-    private val url = topicUrl(baseUrl, topicsStr)
-    private val parser = NotificationParser()
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val customHeaders: List<CustomHeader>
+) : SingleEndpointAttempt() {
+    private var call: Call? = null
 
-    private var errorCount = 0
-    private lateinit var call: Call
-
-    override fun start() {
-        scope.launch {
-            Log.d(TAG, "[$url] Starting connection for subscriptions: $topicsToSubscriptionIds")
-
-            while (isActive && serviceActive()) {
-                Log.d(TAG, "[$url] (Re-)starting connection for subscriptions: $topicsToSubscriptionIds")
-                val since = repository.getLastNotificationId(topicsToSubscriptionIds.values) ?: ApiService.SINCE_NONE
-
-                try {
-                    val (newCall, source) = api.subscribe(baseUrl, topicsStr, since, user)
-                    call = newCall
-                    if (errorCount > 0) {
-                        errorCount = 0
-                    }
-                    connectionDetailsListener(baseUrl, ConnectionState.CONNECTED, null, 0L)
-                    
-                    // Blocking read loop: reads JSON lines until connection closes or is cancelled
-                    while (isActive && serviceActive() && !source.exhausted()) {
-                        val line = source.readUtf8Line() ?: break
-                        val notificationWithTopic = parser.parseWithTopic(line, subscriptionId = 0, baseUrl = baseUrl)
-                        if (notificationWithTopic != null) {
-                            val topic = notificationWithTopic.topic
-                            val subscriptionId = topicsToSubscriptionIds[topic] ?: continue
-                            val subscription = repository.getSubscription(subscriptionId) ?: continue
-                            val notification = notificationWithTopic.notification.copy(subscriptionId = subscription.id)
-                            notificationListener(subscription, notification)
-                        }
-                    }
-                    
-                    Log.d(TAG, "[$url] Connection closed cleanly")
-                } catch (e: Exception) {
-                    if (!isActive) {
-                        Log.d(TAG, "[$url] Connection cancelled")
-                        break
-                    }
-                    Log.d(TAG, "[$url] Connection broken, reconnecting ...")
-                    errorCount++
-                    val retrySeconds = RETRY_SECONDS.getOrNull(errorCount-1) ?: RETRY_SECONDS.last()
-                    val nextRetryTime = System.currentTimeMillis() + (retrySeconds * 1000L)
-                    val error = if (isConnectionBrokenException(e)) null else e
-                    connectionDetailsListener(baseUrl, ConnectionState.CONNECTING, error, nextRetryTime)
-                    Log.w(TAG, "[$url] Retrying connection in ${retrySeconds}s ...")
-                    delay(retrySeconds * 1000L)
-                }
+    override suspend fun runTransport(onReady: () -> Unit, onEvent: suspend (String) -> Unit) {
+        val request = HttpUtil.requestBuilder(topicUrlJson(endpoint, topics, since), user, customHeaders).build()
+        val newCall = httpClient.newCall(request)
+        // Публикация Call и проверка отмены выполняются до блокирующего execute.
+        synchronized(lock) {
+            if (cancelled) { newCall.cancel(); return }
+            call = newCall
+        }
+        newCall.execute().use { response ->
+            if (!response.isSuccessful) throw responseFailure(response)
+            val contentType = response.body.contentType()
+            if (contentType?.type != "application" || contentType.subtype !in setOf("json", "x-ndjson", "ndjson")) {
+                throw EndpointProtocolException("Сервер вернул неподдерживаемый Content-Type потока ntfy")
             }
-            Log.d(TAG, "[$url] Connection fully SHUT DOWN")
+            val source = response.body.source()
+            var ready = false
+            while (!isCancelled()) {
+                currentCoroutineContext().ensureActive()
+                val line = source.readUtf8Line() ?: throw EOFException("Сервер закрыл поток ntfy")
+                if (line.isBlank()) continue
+                validateNtfyEvent(line)
+                if (!ready) {
+                    ready = true
+                    if (isCancelled()) return
+                    onReady()
+                }
+                currentCoroutineContext().ensureActive()
+                if (!isCancelled()) onEvent(line)
+            }
         }
     }
 
-    override fun close() {
-        Log.d(TAG, "[$url] Cancelling connection")
-        scope.cancel()
-        if (this::call.isInitialized) call.cancel()
-    }
-
-    companion object {
-        private const val TAG = "NtfyJsonConnection"
-        private val RETRY_SECONDS = listOf(5, 10, 15, 20, 30, 45, 60, 120)
+    override fun cancel() {
+        synchronized(lock) {
+            cancelled = true
+            call?.cancel()
+            call = null
+        }
     }
 }

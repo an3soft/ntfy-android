@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="server_default_title">Сервер по умолчанию</string>
+    <string name="server_default_builtin">Встроенный сервер</string>
+    <string name="server_default_description">Выберите профиль для новых подписок и операций. Существующие подписки останутся на своих серверах. Новый профиль можно создать в разделе «Профили серверов».</string>
+    <string name="server_profiles_title">Профили серверов</string>
+    <string name="server_profiles_summary">Названия, адреса подключения и публичные адреса серверов</string>
+    <string name="server_profile_title">Профиль сервера</string>
+    <string name="server_profile_add">Добавить профиль</string>
+    <string name="server_profile_add_help">Создать сервер с одним или несколькими адресами</string>
+    <string name="server_profile_name">Название</string>
+    <string name="server_profile_key">Постоянный ключ: %1$s</string>
+    <string name="server_profile_new_key">При создании публичный адрес станет постоянным ключом. Позднейшее изменение адресов не меняет ключ и историю подписок.</string>
+    <string name="server_profile_endpoints">Адреса подключения: LAN;WAN</string>
+    <string name="server_profile_endpoints_help">Укажите адреса одного и того же сервера через точку с запятой в порядке предпочтения, например https://ntfy.home.arpa;https://push.example.org. При отказе первого приложение попробует следующий. Изменение действует на все подписки этого профиля.</string>
+    <string name="server_profile_public_url">Публичный адрес</string>
+    <string name="server_profile_public_help">Один адрес для внешних ссылок и UnifiedPush. Его изменение может потребовать повторной регистрации UnifiedPush у приложений.</string>
+    <string name="server_profile_credentials_help">Сохранённые имя и пароль или токен профиля будут передаваться на ВСЕ перечисленные адреса. Добавляйте только адреса вашего сервера. Пользовательские заголовки и сертификаты настраиваются отдельно для каждого адреса.</string>
+    <string name="server_profile_http_warning">В списке есть HTTP: имя, пароль или токен будут передаваться без шифрования. Используйте HTTPS, включая локальную сеть.</string>
+    <string name="server_public_invalid">Укажите один адрес сервера без пути, параметров, фрагмента и учётных данных.</string>
+    <string name="server_profile_exists">Такой профиль или адрес уже существует. Откройте его для редактирования.</string>
+    <string name="server_profile_save_error">Не удалось сохранить профиль. Проверьте адреса и конфликты с другими серверами.</string>
+</resources>

@@ -7,8 +7,10 @@ import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
+import android.widget.RadioGroup
 import android.widget.TextView
 import androidx.fragment.app.DialogFragment
+import androidx.lifecycle.lifecycleScope
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
@@ -16,30 +18,39 @@ import io.heckel.ntfy.R
 import io.heckel.ntfy.db.Repository
 import io.heckel.ntfy.db.User
 import io.heckel.ntfy.util.AfterChangedTextWatcher
-import io.heckel.ntfy.util.validUrl
-import kotlinx.coroutines.CoroutineScope
+import io.heckel.ntfy.util.validBaseUrl
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class UserFragment : DialogFragment() {
-    private var user: User? = null
+    private var userBaseUrl: String? = null
+    private var originalAuthType: String? = null
+    private var ready = false
+    private var saving = false
+    private var validationJob: Job? = null
     private lateinit var baseUrlsInUse: ArrayList<String>
     private lateinit var listener: UserDialogListener
     private lateinit var repository: Repository
-
     private lateinit var toolbar: MaterialToolbar
     private lateinit var saveMenuItem: MenuItem
     private lateinit var deleteMenuItem: MenuItem
-    private lateinit var descriptionView: TextView
     private lateinit var baseUrlViewLayout: TextInputLayout
     private lateinit var baseUrlView: TextInputEditText
+    private lateinit var authTypeView: RadioGroup
+    private lateinit var usernameLayout: TextInputLayout
+    private lateinit var passwordLayout: TextInputLayout
+    private lateinit var tokenLayout: TextInputLayout
     private lateinit var usernameView: TextInputEditText
     private lateinit var passwordView: TextInputEditText
+    private lateinit var tokenView: TextInputEditText
 
     interface UserDialogListener {
-        fun onAddUser(dialog: DialogFragment, user: User)
-        fun onUpdateUser(dialog: DialogFragment, user: User)
+        suspend fun onAddUser(dialog: DialogFragment, user: User)
+        suspend fun onUpdateUser(dialog: DialogFragment, user: User)
         fun onDeleteUser(dialog: DialogFragment, baseUrl: String)
     }
 
@@ -50,40 +61,17 @@ class UserFragment : DialogFragment() {
     }
 
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
-        if (activity == null) {
-            throw IllegalStateException("Activity cannot be null")
-        }
-
-        // Reconstruct user (if it is present in the bundle)
-        val baseUrl = arguments?.getString(BUNDLE_BASE_URL)
-        val username = arguments?.getString(BUNDLE_USERNAME)
-        val password = arguments?.getString(BUNDLE_PASSWORD)
-
-        if (baseUrl != null && username != null && password != null) {
-            user = User(baseUrl, username, password)
-        }
-
-        // Required for validation
+        ready = false
+        userBaseUrl = arguments?.getString(BUNDLE_BASE_URL)
         baseUrlsInUse = arguments?.getStringArrayList(BUNDLE_BASE_URLS_IN_USE) ?: arrayListOf()
-
-        // Build root view
         val view = requireActivity().layoutInflater.inflate(R.layout.fragment_user_dialog, null)
-
-        // Setup toolbar
         toolbar = view.findViewById(R.id.user_dialog_toolbar)
-        toolbar.setNavigationOnClickListener {
-            dismiss()
-        }
-        toolbar.setOnMenuItemClickListener { menuItem ->
-            when (menuItem.itemId) {
-                R.id.user_dialog_action_save -> {
-                    saveClicked()
-                    true
-                }
+        toolbar.setNavigationOnClickListener { dismiss() }
+        toolbar.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                R.id.user_dialog_action_save -> { saveClicked(); true }
                 R.id.user_dialog_action_delete -> {
-                    if (this::listener.isInitialized) {
-                        listener.onDeleteUser(this, user!!.baseUrl)
-                    }
+                    userBaseUrl?.let { listener.onDeleteUser(this, it) }
                     dismiss()
                     true
                 }
@@ -92,146 +80,184 @@ class UserFragment : DialogFragment() {
         }
         saveMenuItem = toolbar.menu.findItem(R.id.user_dialog_action_save)
         deleteMenuItem = toolbar.menu.findItem(R.id.user_dialog_action_delete)
-
-        // Setup views
-        descriptionView = view.findViewById(R.id.user_dialog_description)
         baseUrlViewLayout = view.findViewById(R.id.user_dialog_base_url_layout)
         baseUrlView = view.findViewById(R.id.user_dialog_base_url)
+        authTypeView = view.findViewById(R.id.user_dialog_auth_type)
+        usernameLayout = view.findViewById(R.id.user_dialog_username_layout)
+        passwordLayout = view.findViewById(R.id.user_dialog_password_layout)
+        tokenLayout = view.findViewById(R.id.user_dialog_token_layout)
         usernameView = view.findViewById(R.id.user_dialog_username)
         passwordView = view.findViewById(R.id.user_dialog_password)
-
-        if (user == null) {
-            toolbar.setTitle(R.string.user_dialog_title_add)
-            descriptionView.text = getString(R.string.user_dialog_description_add)
-            baseUrlViewLayout.visibility = View.VISIBLE
-            passwordView.hint = getString(R.string.user_dialog_password_hint_add)
-            saveMenuItem.setTitle(R.string.user_dialog_button_add)
-            deleteMenuItem.isVisible = false
-        } else {
-            toolbar.setTitle(R.string.user_dialog_title_edit)
-            descriptionView.text = getString(R.string.user_dialog_description_edit)
-            baseUrlViewLayout.visibility = View.GONE
-            usernameView.setText(user!!.username)
-            passwordView.hint = getString(R.string.user_dialog_password_hint_edit)
-            saveMenuItem.setTitle(R.string.common_button_save)
-            deleteMenuItem.isVisible = true
-        }
-
-        // Validate input when typing
-        val textWatcher = AfterChangedTextWatcher {
+        tokenView = view.findViewById(R.id.user_dialog_token)
+        view.findViewById<TextView>(R.id.user_dialog_description).setText(R.string.auth_user_description)
+        val editing = userBaseUrl != null
+        toolbar.setTitle(if (editing) R.string.user_dialog_title_edit else R.string.user_dialog_title_add)
+        saveMenuItem.setTitle(if (editing) R.string.common_button_save else R.string.user_dialog_button_add)
+        deleteMenuItem.isVisible = editing
+        baseUrlViewLayout.visibility = if (editing) View.GONE else View.VISIBLE
+        saveMenuItem.isEnabled = false
+        val watcher = AfterChangedTextWatcher { validateInput() }
+        listOf(baseUrlView, usernameView, passwordView, tokenView).forEach { it.addTextChangedListener(watcher) }
+        authTypeView.setOnCheckedChangeListener { _, _ ->
+            passwordView.text?.clear()
+            tokenView.text?.clear()
+            updateAuthFields()
             validateInput()
         }
-        baseUrlView.addTextChangedListener(textWatcher)
-        usernameView.addTextChangedListener(textWatcher)
-        passwordView.addTextChangedListener(textWatcher)
-
-        // Build dialog
-        val dialog = Dialog(requireContext(), R.style.Theme_App_FullScreenDialog)
-        dialog.setContentView(view)
-
-        // Initial validation
-        validateInput()
-
-        return dialog
+        setFieldsEnabled(false)
+        updateAuthFields()
+        lifecycleScope.launch {
+            val existing = userBaseUrl?.let { key -> withContext(Dispatchers.IO) { repository.getUser(key) } }
+            originalAuthType = existing?.authType
+            usernameView.setText(savedInstanceState?.getString("editedUsername") ?: existing?.username.orEmpty())
+            val selectedType = savedInstanceState?.getString("editedAuthType") ?: originalAuthType
+            authTypeView.check(if (selectedType == "token") R.id.user_dialog_auth_token else R.id.user_dialog_auth_basic)
+            ready = true
+            setFieldsEnabled(true)
+            updateAuthFields()
+            validateInput()
+        }
+        return Dialog(requireContext(), R.style.Theme_App_FullScreenDialog).apply { setContentView(view) }
     }
 
     override fun onStart() {
         super.onStart()
-        dialog?.window?.apply {
-            setLayout(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
+        dialog?.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     }
 
     override fun onResume() {
         super.onResume()
-        // Show keyboard after the dialog is fully visible
-        val focusView = if (user != null) usernameView else baseUrlView
+        val focusView = if (userBaseUrl == null) baseUrlView else if (isToken()) tokenView else usernameView
         focusView.postDelayed({
+            if (!isAdded) return@postDelayed
             focusView.requestFocus()
-            if (user != null && usernameView.text != null) {
-                usernameView.setSelection(usernameView.text!!.length)
-            }
             val imm = requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             imm?.showSoftInput(focusView, InputMethodManager.SHOW_IMPLICIT)
         }, 200)
     }
 
-    private fun saveClicked() {
-        if (!this::listener.isInitialized) return
-        val baseUrl = baseUrlView.text?.toString() ?: ""
-        val username = usernameView.text?.toString() ?: ""
-        val password = passwordView.text?.toString() ?: ""
-        if (user == null) {
-            user = User(baseUrl, username, password)
-            listener.onAddUser(this, user!!)
-        } else {
-            user = if (password.isNotEmpty()) {
-                user!!.copy(username = username, password = password)
-            } else {
-                user!!.copy(username = username)
-            }
-            listener.onUpdateUser(this, user!!)
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (ready) {
+            outState.putString("editedUsername", usernameView.text.toString())
+            outState.putString("editedAuthType", if (isToken()) "token" else "basic")
         }
-        dismiss()
+    }
+
+    private fun setFieldsEnabled(enabled: Boolean) {
+        listOf(baseUrlView, usernameView, passwordView, tokenView).forEach { it.isEnabled = enabled }
+        for (index in 0 until authTypeView.childCount) authTypeView.getChildAt(index).isEnabled = enabled
+        deleteMenuItem.isEnabled = enabled
+    }
+
+    private fun isToken() = authTypeView.checkedRadioButtonId == R.id.user_dialog_auth_token
+
+    private fun updateAuthFields() {
+        val token = isToken()
+        usernameLayout.visibility = if (token) View.GONE else View.VISIBLE
+        passwordLayout.visibility = if (token) View.GONE else View.VISIBLE
+        tokenLayout.visibility = if (token) View.VISIBLE else View.GONE
+        passwordLayout.hint = getString(if (originalAuthType == "basic") R.string.auth_password_keep else R.string.auth_password)
+        tokenLayout.hint = getString(if (originalAuthType == "token") R.string.auth_token_keep else R.string.auth_token)
+    }
+
+    private suspend fun createUser(baseUrl: String, authType: String, username: String, password: String, token: String): User {
+        // Прежний секрет читается только из хранилища и сохраняется только для того же типа.
+        val old = if (userBaseUrl != null) repository.getUser(baseUrl) else null
+        return if (authType == "token") {
+            User(baseUrl, "", "", "token", token.ifEmpty { old?.takeIf { it.authType == "token" }?.token.orEmpty() })
+        } else {
+            User(baseUrl, username, password.ifEmpty { old?.takeIf { it.authType == "basic" }?.password.orEmpty() }, "basic", null)
+        }.also { it.validate() }
+    }
+
+    private fun saveClicked() {
+        if (!ready || saving || !saveMenuItem.isEnabled) return
+        validationJob?.cancel()
+        saving = true
+        saveMenuItem.isEnabled = false
+        setFieldsEnabled(false)
+        val baseUrl = userBaseUrl ?: baseUrlView.text.toString()
+        val authType = if (isToken()) "token" else "basic"
+        val username = usernameView.text.toString()
+        val password = passwordView.text.toString()
+        val token = tokenView.text.toString()
+        val owner = requireActivity()
+        val adding = userBaseUrl == null
+        owner.lifecycleScope.launch {
+            try {
+                // Запись и refresh завершаются даже при закрытии формы или смене Activity.
+                withContext(NonCancellable + Dispatchers.IO) {
+                    val result = createUser(baseUrl, authType, username, password, token)
+                    if (adding) listener.onAddUser(this@UserFragment, result)
+                    else listener.onUpdateUser(this@UserFragment, result)
+                }
+                if (isAdded) dismissAllowingStateLoss()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (!isAdded) return@launch
+                saving = false
+                setFieldsEnabled(true)
+                (if (isToken()) tokenLayout else passwordLayout).error = getString(R.string.auth_invalid_credentials)
+                saveMenuItem.isEnabled = true
+            }
+        }
     }
 
     private fun validateInput() {
-        if (!this::saveMenuItem.isInitialized) return // As per crash seen in Google Play
-
-        val baseUrl = baseUrlView.text?.toString() ?: ""
-        val username = usernameView.text?.toString() ?: ""
-        val password = passwordView.text?.toString() ?: ""
-        
-        // Clear previous errors
+        if (!ready || saving) return
+        validationJob?.cancel()
+        saveMenuItem.isEnabled = false
+        val baseUrl = userBaseUrl ?: baseUrlView.text.toString()
+        val authType = if (isToken()) "token" else "basic"
+        val username = usernameView.text.toString()
+        val password = passwordView.text.toString()
+        val token = tokenView.text.toString()
         baseUrlViewLayout.error = null
-        
-        if (user == null) {
-            CoroutineScope(Dispatchers.Main).launch {
-                val hasAuthorizationHeader = hasAuthorizationHeader(baseUrl)
-                if (hasAuthorizationHeader) {
-                    baseUrlViewLayout.error = getString(R.string.user_dialog_base_url_error_authorization_header_exists)
+        passwordLayout.error = null
+        tokenLayout.error = null
+        validationJob = lifecycleScope.launch {
+            val (valid, conflict, duplicate) = withContext(Dispatchers.IO) {
+                if (!validBaseUrl(baseUrl)) return@withContext Triple(false, false, false)
+                try {
+                    val valid = try {
+                        createUser(baseUrl, authType, username, password, token)
+                        true
+                    } catch (_: IllegalArgumentException) { false }
+                    val canonical = repository.getCanonicalBaseUrl(baseUrl)
+                    val endpoints = if (repository.getServerProfiles().any { it.canonicalBaseUrl == canonical }) {
+                        repository.getServerEndpoints(canonical)
+                    } else listOf(canonical)
+                    val conflict = endpoints.any { endpoint ->
+                        repository.getCustomHeaders(endpoint).any { it.name.equals("Authorization", ignoreCase = true) }
+                    }
+                    val duplicate = userBaseUrl == null && (baseUrlsInUse.contains(baseUrl) || repository.getUser(baseUrl) != null)
+                    Triple(valid, conflict, duplicate)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    Triple(false, false, false)
                 }
-                saveMenuItem.isEnabled = validUrl(baseUrl)
-                        && !baseUrlsInUse.contains(baseUrl)
-                        && !hasAuthorizationHeader
-                        && username.isNotEmpty() && password.isNotEmpty()
             }
-        } else {
-            saveMenuItem.isEnabled = username.isNotEmpty() // Unchanged if left blank
-        }
-    }
-
-    private suspend fun hasAuthorizationHeader(baseUrl: String): Boolean {
-        if (!this::repository.isInitialized || !validUrl(baseUrl)) {
-            return false
-        }
-        return withContext(Dispatchers.IO) {
-            repository.getCustomHeaders(baseUrl)
-                .any { it.name.equals("Authorization", ignoreCase = true) }
+            if (conflict) baseUrlViewLayout.error = getString(R.string.user_dialog_base_url_error_authorization_header_exists)
+            if (!valid && (if (isToken()) token else password).isNotEmpty()) {
+                (if (isToken()) tokenLayout else passwordLayout).error = getString(R.string.auth_invalid_credentials)
+            }
+            saveMenuItem.isEnabled = validBaseUrl(baseUrl) && valid && !conflict && !duplicate
         }
     }
 
     companion object {
         const val TAG = "NtfyUserFragment"
         private const val BUNDLE_BASE_URL = "baseUrl"
-        private const val BUNDLE_USERNAME = "username"
-        private const val BUNDLE_PASSWORD = "password"
         private const val BUNDLE_BASE_URLS_IN_USE = "baseUrlsInUse"
 
-        fun newInstance(user: User?, baseUrlsInUse: ArrayList<String>): UserFragment {
-            val fragment = UserFragment()
-            val args = Bundle()
-            args.putStringArrayList(BUNDLE_BASE_URLS_IN_USE, baseUrlsInUse)
-            if (user != null) {
-                args.putString(BUNDLE_BASE_URL, user.baseUrl)
-                args.putString(BUNDLE_USERNAME, user.username)
-                args.putString(BUNDLE_PASSWORD, user.password)
+        fun newInstance(user: User?, baseUrlsInUse: ArrayList<String>): UserFragment = UserFragment().apply {
+            arguments = Bundle().apply {
+                putStringArrayList(BUNDLE_BASE_URLS_IN_USE, baseUrlsInUse)
+                user?.let { putString(BUNDLE_BASE_URL, it.baseUrl) }
             }
-            fragment.arguments = args
-            return fragment
         }
     }
 }

@@ -9,6 +9,7 @@ import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.widget.TextView
 import androidx.fragment.app.DialogFragment
+import androidx.lifecycle.lifecycleScope
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
@@ -17,13 +18,18 @@ import io.heckel.ntfy.db.CustomHeader
 import io.heckel.ntfy.db.Repository
 import io.heckel.ntfy.util.AfterChangedTextWatcher
 import io.heckel.ntfy.util.validUrl
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class CustomHeaderFragment : DialogFragment() {
     private var header: CustomHeader? = null
+    private var ready = false
+    private var saving = false
+    private var validationJob: Job? = null
     private lateinit var listener: CustomHeaderDialogListener
     private lateinit var repository: Repository
 
@@ -38,9 +44,9 @@ class CustomHeaderFragment : DialogFragment() {
     private lateinit var headerNameLayout: TextInputLayout
 
     interface CustomHeaderDialogListener {
-        fun onAddCustomHeader(dialog: DialogFragment, header: CustomHeader)
-        fun onUpdateCustomHeader(dialog: DialogFragment, oldHeader: CustomHeader, newHeader: CustomHeader)
-        fun onDeleteCustomHeader(dialog: DialogFragment, header: CustomHeader)
+        suspend fun onAddCustomHeader(dialog: DialogFragment, header: CustomHeader)
+        suspend fun onUpdateCustomHeader(dialog: DialogFragment, oldHeader: CustomHeader, newHeader: CustomHeader)
+        suspend fun onDeleteCustomHeader(dialog: DialogFragment, header: CustomHeader)
     }
 
     override fun onAttach(context: Context) {
@@ -54,14 +60,10 @@ class CustomHeaderFragment : DialogFragment() {
             throw IllegalStateException("Activity cannot be null")
         }
 
-        // Reconstruct header (if it is present in the bundle)
+        ready = false
         val baseUrl = arguments?.getString(BUNDLE_BASE_URL)
         val headerName = arguments?.getString(BUNDLE_HEADER_NAME)
-        val headerValue = arguments?.getString(BUNDLE_HEADER_VALUE)
-
-        if (baseUrl != null && headerName != null && headerValue != null) {
-            header = CustomHeader(baseUrl, headerName, headerValue)
-        }
+        val editing = baseUrl != null && headerName != null
 
         // Build root view
         val view = requireActivity().layoutInflater.inflate(R.layout.fragment_custom_header_dialog, null)
@@ -78,10 +80,7 @@ class CustomHeaderFragment : DialogFragment() {
                     true
                 }
                 R.id.custom_header_dialog_action_delete -> {
-                    if (this::listener.isInitialized) {
-                        listener.onDeleteCustomHeader(this, header!!)
-                    }
-                    dismiss()
+                    saveClicked(delete = true)
                     true
                 }
                 else -> false
@@ -98,7 +97,7 @@ class CustomHeaderFragment : DialogFragment() {
         headerValueView = view.findViewById(R.id.custom_header_dialog_value)
         headerNameLayout = view.findViewById(R.id.custom_header_dialog_name_layout)
 
-        if (header == null) {
+        if (!editing) {
             toolbar.setTitle(R.string.custom_headers_dialog_title_add)
             descriptionView.text = getString(R.string.custom_headers_dialog_description_add)
             baseUrlViewLayout.visibility = View.VISIBLE
@@ -108,9 +107,8 @@ class CustomHeaderFragment : DialogFragment() {
             toolbar.setTitle(R.string.custom_headers_dialog_title_edit)
             descriptionView.text = getString(R.string.custom_headers_dialog_description_edit)
             baseUrlViewLayout.visibility = View.GONE
-            baseUrlView.setText(header!!.baseUrl)
-            headerNameView.setText(header!!.name)
-            headerValueView.setText(header!!.value)
+            baseUrlView.setText(baseUrl)
+            headerNameView.setText(headerName)
             saveMenuItem.setTitle(R.string.common_button_save)
             deleteMenuItem.isVisible = true
         }
@@ -127,8 +125,22 @@ class CustomHeaderFragment : DialogFragment() {
         val dialog = Dialog(requireContext(), R.style.Theme_App_FullScreenDialog)
         dialog.setContentView(view)
 
-        // Initial validation
-        validateInput()
+        setFieldsEnabled(false)
+        lifecycleScope.launch {
+            if (editing) {
+                header = withContext(Dispatchers.IO) {
+                    repository.getCustomHeaders(baseUrl!!).firstOrNull { it.name == headerName }
+                }
+                if (header == null) {
+                    headerNameLayout.error = getString(R.string.auth_invalid_credentials)
+                    return@launch
+                }
+                headerValueView.setText(header!!.value)
+            }
+            ready = true
+            setFieldsEnabled(true)
+            validateInput()
+        }
 
         return dialog
     }
@@ -148,6 +160,7 @@ class CustomHeaderFragment : DialogFragment() {
         // Show keyboard after the dialog is fully visible
         val focusView = if (header != null) headerNameView else baseUrlView
         focusView.postDelayed({
+            if (!isAdded) return@postDelayed
             focusView.requestFocus()
             if (header != null && headerNameView.text != null) {
                 headerNameView.setSelection(headerNameView.text!!.length)
@@ -157,67 +170,94 @@ class CustomHeaderFragment : DialogFragment() {
         }, 200)
     }
 
-    private fun saveClicked() {
-        if (!this::listener.isInitialized) return
-        val baseUrl = baseUrlView.text?.toString() ?: ""
-        val headerName = headerNameView.text?.toString()?.trim() ?: ""
-        val headerValue = headerValueView.text?.toString()?.trim() ?: ""
+    private fun setFieldsEnabled(enabled: Boolean) {
+        listOf(baseUrlView, headerNameView, headerValueView).forEach { it.isEnabled = enabled }
+        saveMenuItem.isEnabled = false
+        deleteMenuItem.isEnabled = enabled
+    }
 
-        if (header == null) {
-            val newHeader = CustomHeader(baseUrl, headerName, headerValue)
-            listener.onAddCustomHeader(this, newHeader)
-        } else {
-            val newHeader = CustomHeader(
-                baseUrl.ifEmpty { header!!.baseUrl },
-                headerName,
-                headerValue
-            )
-            listener.onUpdateCustomHeader(this, header!!, newHeader)
+    private fun saveClicked(delete: Boolean = false) {
+        if (!ready || saving || (!delete && !saveMenuItem.isEnabled)) return
+        val old = header
+        val newHeader = CustomHeader(
+            old?.baseUrl ?: baseUrlView.text.toString(),
+            headerNameView.text.toString().trim(),
+            headerValueView.text.toString()
+        )
+        saving = true
+        validationJob?.cancel()
+        setFieldsEnabled(false)
+        val owner = requireActivity()
+        owner.lifecycleScope.launch {
+            try {
+                // Завершаем запись до закрытия формы; секрет не попадает в сообщения ошибок.
+                withContext(NonCancellable + Dispatchers.IO) {
+                    if (delete && old != null) listener.onDeleteCustomHeader(this@CustomHeaderFragment, old)
+                    else if (old == null) listener.onAddCustomHeader(this@CustomHeaderFragment, newHeader)
+                    else listener.onUpdateCustomHeader(this@CustomHeaderFragment, old, newHeader)
+                }
+                if (isAdded) dismissAllowingStateLoss()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isAdded) return@launch
+                saving = false
+                setFieldsEnabled(true)
+                headerNameLayout.error = getString(if (e is IllegalArgumentException) {
+                    R.string.custom_headers_dialog_error_user_exists
+                } else R.string.auth_connection_failed)
+                saveMenuItem.isEnabled = true
+            }
         }
-        dismiss()
     }
 
     private fun validateInput() {
-        if (!this::saveMenuItem.isInitialized) return // As per crash seen in Google Play
+        if (!ready || saving) return
 
         val baseUrl = baseUrlView.text?.toString() ?: ""
         val headerName = headerNameView.text?.toString()?.trim() ?: ""
-        val headerValue = headerValueView.text?.toString()?.trim() ?: ""
 
         // Clear previous errors
         headerNameLayout.error = null
 
         // Validate header name and check if a user already exists for this server
-        CoroutineScope(Dispatchers.Main).launch {
-            var isValid = true
-            val targetBaseUrl = if (header != null) header!!.baseUrl else baseUrl
-            
-            if (headerName.isNotEmpty()) {
-                if (!validateHeaderName(headerName)) {
-                    headerNameLayout.error = getString(R.string.custom_headers_dialog_error_invalid_name)
-                    isValid = false
-                } else if (isReservedHeader(headerName)) {
-                    headerNameLayout.error = getString(R.string.custom_headers_dialog_error_reserved_name)
-                    isValid = false
-                } else if (isDuplicateHeader(targetBaseUrl, headerName)) {
-                    headerNameLayout.error = getString(R.string.custom_headers_dialog_error_duplicate)
-                    isValid = false
-                } else if (headerName.equals("Authorization", ignoreCase = true) && hasUserForServer(targetBaseUrl)) {
-                    headerNameLayout.error = getString(R.string.custom_headers_dialog_error_user_exists)
-                    isValid = false
+        validationJob?.cancel()
+        saveMenuItem.isEnabled = false
+        if (!validUrl(header?.baseUrl ?: baseUrl)) return
+        validationJob = lifecycleScope.launch {
+            try {
+                var isValid = true
+                val targetBaseUrl = if (header != null) header!!.baseUrl else baseUrl
+
+                if (headerName.isNotEmpty()) {
+                    if (!validateHeaderName(headerName)) {
+                        headerNameLayout.error = getString(R.string.custom_headers_dialog_error_invalid_name)
+                        isValid = false
+                    } else if (isReservedHeader(headerName)) {
+                        headerNameLayout.error = getString(R.string.custom_headers_dialog_error_reserved_name)
+                        isValid = false
+                    } else if (isDuplicateHeader(targetBaseUrl, headerName)) {
+                        headerNameLayout.error = getString(R.string.custom_headers_dialog_error_duplicate)
+                        isValid = false
+                    } else if (headerName.equals("Authorization", ignoreCase = true) && hasUserForServer(targetBaseUrl)) {
+                        headerNameLayout.error = getString(R.string.custom_headers_dialog_error_user_exists)
+                        isValid = false
+                    }
                 }
-            }
-            if (header == null) {
-                // New header: baseUrl, name, and value required
-                saveMenuItem.isEnabled = validUrl(baseUrl)
-                        && headerName.isNotEmpty()
-                        && headerValue.isNotEmpty()
-                        && isValid
-            } else {
-                // Editing header: name and value required
-                saveMenuItem.isEnabled = headerName.isNotEmpty()
-                        && headerValue.isNotEmpty()
-                        && isValid
+                if (header == null) {
+                    // Для нового заголовка обязательны адрес и имя.
+                    saveMenuItem.isEnabled = validUrl(baseUrl)
+                            && headerName.isNotEmpty()
+                            && isValid
+                } else {
+                    // Пустое значение заголовка допустимо.
+                    saveMenuItem.isEnabled = headerName.isNotEmpty()
+                            && isValid
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                saveMenuItem.isEnabled = false
             }
         }
     }
@@ -274,7 +314,6 @@ class CustomHeaderFragment : DialogFragment() {
         const val TAG = "NtfyCustomHeaderFragment"
         private const val BUNDLE_BASE_URL = "baseUrl"
         private const val BUNDLE_HEADER_NAME = "headerName"
-        private const val BUNDLE_HEADER_VALUE = "headerValue"
 
         fun newInstance(header: CustomHeader?): CustomHeaderFragment {
             val fragment = CustomHeaderFragment()
@@ -282,7 +321,6 @@ class CustomHeaderFragment : DialogFragment() {
             if (header != null) {
                 args.putString(BUNDLE_BASE_URL, header.baseUrl)
                 args.putString(BUNDLE_HEADER_NAME, header.name)
-                args.putString(BUNDLE_HEADER_VALUE, header.value)
             }
             fragment.arguments = args
             return fragment

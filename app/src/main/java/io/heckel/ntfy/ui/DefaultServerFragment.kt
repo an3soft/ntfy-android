@@ -3,27 +3,19 @@ package io.heckel.ntfy.ui
 import android.app.Dialog
 import android.content.Context
 import android.os.Bundle
-import android.view.MenuItem
-import android.view.ViewGroup
-import android.view.inputmethod.InputMethodManager
+import android.widget.ArrayAdapter
+import android.widget.Spinner
 import androidx.fragment.app.DialogFragment
-import com.google.android.material.appbar.MaterialToolbar
-import com.google.android.material.textfield.TextInputEditText
-import com.google.android.material.textfield.TextInputLayout
+import androidx.lifecycle.lifecycleScope
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.heckel.ntfy.R
-import io.heckel.ntfy.util.AfterChangedTextWatcher
-import io.heckel.ntfy.util.normalizeBaseUrl
-import io.heckel.ntfy.util.validBaseUrl
+import io.heckel.ntfy.db.Repository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class DefaultServerFragment : DialogFragment() {
-    private var currentUrl: String? = null
     private lateinit var listener: DefaultServerDialogListener
-
-    private lateinit var toolbar: MaterialToolbar
-    private lateinit var saveMenuItem: MenuItem
-    private lateinit var resetMenuItem: MenuItem
-    private lateinit var urlViewLayout: TextInputLayout
-    private lateinit var urlView: TextInputEditText
 
     interface DefaultServerDialogListener {
         fun onDefaultServerUpdated(dialog: DialogFragment, url: String)
@@ -35,129 +27,48 @@ class DefaultServerFragment : DialogFragment() {
     }
 
     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
-        if (activity == null) {
-            throw IllegalStateException("Activity cannot be null")
-        }
-
-        // Get current URL from arguments
-        currentUrl = arguments?.getString(BUNDLE_CURRENT_URL)
-
-        // Build root view
-        val view = requireActivity().layoutInflater.inflate(R.layout.fragment_default_server_dialog, null)
-
-        // Setup toolbar
-        toolbar = view.findViewById(R.id.default_server_dialog_toolbar)
-        toolbar.setNavigationOnClickListener {
-            dismiss()
-        }
-        toolbar.setOnMenuItemClickListener { menuItem ->
-            when (menuItem.itemId) {
-                R.id.default_server_dialog_action_save -> {
-                    saveClicked()
-                    true
+        val view = requireActivity().layoutInflater.inflate(R.layout.fragment_default_server_selection, null)
+        val spinner = view.findViewById<Spinner>(R.id.server_default_selection)
+        val dialog = MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.server_default_title)
+            .setView(view)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.common_button_save, null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).isEnabled = false
+            lifecycleScope.launch {
+                val repository = Repository.getInstance(requireContext())
+                val profiles = withContext(Dispatchers.IO) {
+                    repository.ensureServerProfile(getString(R.string.app_base_url))
+                    arguments?.getString(BUNDLE_CURRENT_URL)?.takeIf { it.isNotEmpty() }?.let { repository.ensureServerProfile(it) }
+                    repository.getServerProfiles()
                 }
-                R.id.default_server_dialog_action_reset -> {
-                    resetClicked()
-                    true
+                val labels = listOf(getString(R.string.server_default_builtin)) + profiles.map {
+                    it.displayName?.takeIf { name -> name.isNotBlank() }?.let { name -> "$name — ${it.canonicalBaseUrl}" } ?: it.canonicalBaseUrl
                 }
-                else -> false
+                spinner.adapter = ArrayAdapter(requireContext(), android.R.layout.simple_spinner_dropdown_item, labels)
+                val current = arguments?.getString(BUNDLE_CURRENT_URL)
+                val canonical = current?.takeIf { it.isNotEmpty() }?.let { withContext(Dispatchers.IO) { repository.getCanonicalBaseUrl(it) } }
+                spinner.setSelection(profiles.indexOfFirst { it.canonicalBaseUrl == canonical } + 1)
+                dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).apply {
+                    isEnabled = true
+                    setOnClickListener {
+                        val position = spinner.selectedItemPosition
+                        listener.onDefaultServerUpdated(this@DefaultServerFragment, if (position == 0) "" else profiles[position - 1].canonicalBaseUrl)
+                        dismiss()
+                    }
+                }
             }
         }
-        saveMenuItem = toolbar.menu.findItem(R.id.default_server_dialog_action_save)
-        resetMenuItem = toolbar.menu.findItem(R.id.default_server_dialog_action_reset)
-
-        // Setup views
-        urlViewLayout = view.findViewById(R.id.default_server_dialog_url_layout)
-        urlView = view.findViewById(R.id.default_server_dialog_url)
-
-        // Set current URL
-        urlView.setText(currentUrl ?: "")
-
-        // Show reset option if there's a current URL
-        resetMenuItem.isVisible = !currentUrl.isNullOrEmpty()
-
-        // Validate input when typing
-        urlView.addTextChangedListener(AfterChangedTextWatcher {
-            validateInput()
-        })
-
-        // Build dialog
-        val dialog = Dialog(requireContext(), R.style.Theme_App_FullScreenDialog)
-        dialog.setContentView(view)
-
-        // Initial validation
-        validateInput()
-
         return dialog
-    }
-
-    override fun onStart() {
-        super.onStart()
-        dialog?.window?.apply {
-            setLayout(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        // Show keyboard after the dialog is fully visible
-        urlView.postDelayed({
-            urlView.requestFocus()
-            urlView.text?.let { text ->
-                urlView.setSelection(text.length)
-            }
-            val imm = requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            imm?.showSoftInput(urlView, InputMethodManager.SHOW_IMPLICIT)
-        }, 200)
-    }
-
-    private fun saveClicked() {
-        if (!this::listener.isInitialized) return
-        val url = urlView.text?.toString() ?: ""
-        val normalizedUrl = if (url.isEmpty()) "" else normalizeBaseUrl(url)
-        listener.onDefaultServerUpdated(this, normalizedUrl)
-        dismiss()
-    }
-
-    private fun resetClicked() {
-        if (!this::listener.isInitialized) return
-        listener.onDefaultServerUpdated(this, "")
-        dismiss()
-    }
-
-    private fun validateInput() {
-        if (!this::saveMenuItem.isInitialized) return
-
-        val url = urlView.text?.toString() ?: ""
-
-        // Clear previous errors
-        urlViewLayout.error = null
-
-        if (url.isEmpty()) {
-            // Empty is allowed (means use default)
-            saveMenuItem.isEnabled = true
-        } else if (!validBaseUrl(url)) {
-            // Show error for invalid URL
-            urlViewLayout.error = getString(R.string.default_server_dialog_url_error_invalid)
-            saveMenuItem.isEnabled = false
-        } else {
-            saveMenuItem.isEnabled = true
-        }
     }
 
     companion object {
         const val TAG = "NtfyDefaultServerFragment"
         private const val BUNDLE_CURRENT_URL = "currentUrl"
-
-        fun newInstance(currentUrl: String?): DefaultServerFragment {
-            val fragment = DefaultServerFragment()
-            val args = Bundle()
-            args.putString(BUNDLE_CURRENT_URL, currentUrl ?: "")
-            fragment.arguments = args
-            return fragment
+        fun newInstance(currentUrl: String?) = DefaultServerFragment().apply {
+            arguments = Bundle().apply { putString(BUNDLE_CURRENT_URL, currentUrl) }
         }
     }
 }

@@ -202,7 +202,19 @@ class ConnectionErrorFragment : DialogFragment() {
                 details.isNotAuthorized() -> getString(R.string.connection_error_dialog_not_authorized)
                 else -> getErrorDisplayText(details.error)
             }
-            val stackTrace = details.getStackTraceString()
+            errorTextView.visibility = View.VISIBLE
+            val stackTrace = buildString {
+                details.attemptedEndpoint?.let { appendLine("Текущая попытка: $it") }
+                details.endpointFailures.forEach { failure ->
+                    val reason = when (val error = failure.error) {
+                        is io.heckel.ntfy.service.NotAuthorizedException -> "Отказ в доступе, HTTP ${error.responseCode}"
+                        is io.heckel.ntfy.service.EndpointHttpException -> "Ошибка HTTP ${error.responseCode}"
+                        else -> error.javaClass.simpleName
+                    }
+                    appendLine("${failure.endpoint}: $reason")
+                }
+                append(details.getStackTraceString())
+            }
             if (stackTrace.isNotEmpty()) {
                 stackTraceTextView.text = stackTrace
                 detailsScrollView.visibility = View.VISIBLE

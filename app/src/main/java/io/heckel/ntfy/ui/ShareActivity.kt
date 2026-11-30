@@ -313,9 +313,10 @@ class ShareActivity : AppCompatActivity() {
                     body = body, // May be null
                     filename = filename, // May be empty
                 )
+                val publicBaseUrl = repository.getServerProfile(baseUrl).publicBaseUrl
                 runOnUiThread {
-                    repository.addLastShareTopic(topicUrl(baseUrl, topic))
-                    Log.addScrubTerm(shortUrl(baseUrl), Log.TermType.Domain)
+                    repository.addLastShareTopic(topicUrl(publicBaseUrl, topic))
+                    Log.addScrubTerm(shortUrl(publicBaseUrl), Log.TermType.Domain)
                     Log.addScrubTerm(topic, Log.TermType.Term)
                     finish()
                     Toast
@@ -324,11 +325,7 @@ class ShareActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 val errorMessage = if (e is ApiService.UnauthorizedException) {
-                    if (e.user != null) {
-                        getString(R.string.detail_test_message_error_unauthorized_user, e.user.username)
-                    }  else {
-                        getString(R.string.detail_test_message_error_unauthorized_anon)
-                    }
+                    getString(R.string.detail_test_message_error_unauthorized_anon)
                 } else if (e is ApiService.EntityTooLargeException) {
                     getString(R.string.detail_test_message_error_too_large)
                 } else {

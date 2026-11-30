@@ -28,6 +28,8 @@ import io.heckel.ntfy.work.PollWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
+import io.heckel.ntfy.service.SubscriberServiceManager
 
 class FirebaseService : FirebaseMessagingService() {
     private val repository by lazy { (application as Application).repository }
@@ -60,7 +62,7 @@ class FirebaseService : FirebaseMessagingService() {
             ApiService.EVENT_MESSAGE_CLEAR -> handleMessageClear(remoteMessage)
             ApiService.EVENT_KEEPALIVE -> handleKeepalive(remoteMessage)
             ApiService.EVENT_POLL_REQUEST -> handlePollRequest(remoteMessage)
-            else -> Log.d(TAG, "Discarding unexpected message (2): from=${remoteMessage.from}, data=${data}")
+            else -> Log.d(TAG, "Получен неизвестный тип события FCM")
         }
     }
 
@@ -75,6 +77,20 @@ class FirebaseService : FirebaseMessagingService() {
     }
 
     private fun handlePollRequest(remoteMessage: RemoteMessage) {
+        CoroutineScope(job).launch {
+            repository.deliveryMutex.withLock {
+                val topic = remoteMessage.data["topic"] ?: return@withLock
+                val subscription = repository.getSubscription(getString(R.string.app_base_url), topic) ?: return@withLock
+                if (subscription.instant) {
+                    SubscriberServiceManager.refresh(this@FirebaseService)
+                } else {
+                    enqueuePollRequest(remoteMessage)
+                }
+            }
+        }
+    }
+
+    private fun enqueuePollRequest(remoteMessage: RemoteMessage) {
         val baseUrl = getString(R.string.app_base_url) // Everything from Firebase comes from main service URL!
         val topic = remoteMessage.data["topic"] ?: return
         val constraints = Constraints.Builder()
@@ -102,19 +118,16 @@ class FirebaseService : FirebaseMessagingService() {
         Log.d(TAG, "Received message_delete: from=${remoteMessage.from}, id=$id, topic=$topic, sequenceId=$sequenceId")
 
         CoroutineScope(job).launch {
+            repository.deliveryMutex.withLock {
             val baseUrl = getString(R.string.app_base_url)
-            val subscription = repository.getSubscription(baseUrl, topic) ?: return@launch
+            val subscription = repository.getSubscription(baseUrl, topic) ?: return@withLock
+            if (subscription.instant) {
+                SubscriberServiceManager.refresh(this@FirebaseService)
+                return@withLock
+            }
 
-            // Mark all notifications with this sequenceId as deleted
-            repository.markAsDeletedBySequenceId(subscription.id, sequenceId)
-
-            // Update lastNotificationId to track message stream position
-            repository.updateLastNotificationId(subscription.id, id)
-
-            // Cancel the Android notification (scoped by baseUrl/topic/sequenceId)
-            val notificationId = deriveNotificationId(baseUrl, topic, sequenceId)
-            val notifier = NotificationService(this@FirebaseService)
-            notifier.cancel(notificationId)
+            commitControlEvent(subscription, data, ApiService.EVENT_MESSAGE_DELETE)
+            }
         }
     }
 
@@ -126,20 +139,36 @@ class FirebaseService : FirebaseMessagingService() {
         Log.d(TAG, "Received message_clear: from=${remoteMessage.from}, id=$id, topic=$topic, sequenceId=$sequenceId")
 
         CoroutineScope(job).launch {
+            repository.deliveryMutex.withLock {
             val baseUrl = getString(R.string.app_base_url)
-            val subscription = repository.getSubscription(baseUrl, topic) ?: return@launch
+            val subscription = repository.getSubscription(baseUrl, topic) ?: return@withLock
+            if (subscription.instant) {
+                SubscriberServiceManager.refresh(this@FirebaseService)
+                return@withLock
+            }
 
-            // Mark all notifications with this sequenceId as read
-            repository.markAsReadBySequenceId(subscription.id, sequenceId)
-
-            // Update lastNotificationId to track message stream position
-            repository.updateLastNotificationId(subscription.id, id)
-
-            // Cancel the Android notification (scoped by baseUrl/topic/sequenceId)
-            val notificationId = deriveNotificationId(baseUrl, topic, sequenceId)
-            val notifier = NotificationService(this@FirebaseService)
-            notifier.cancel(notificationId)
+            commitControlEvent(subscription, data, ApiService.EVENT_MESSAGE_CLEAR)
+            }
         }
+    }
+
+    /** Вызывается под deliveryMutex; повторный FCM не применяет старую управляющую операцию. */
+    private suspend fun commitControlEvent(
+        subscription: io.heckel.ntfy.db.Subscription,
+        data: Map<String, String>,
+        event: String
+    ) {
+        val id = data["id"] ?: return
+        val sequenceId = data["sequence_id"] ?: return
+        val packet = com.google.gson.JsonObject().apply {
+            addProperty("id", id)
+            addProperty("time", data["time"]?.toLongOrNull() ?: 0L)
+            addProperty("topic", subscription.topic)
+            addProperty("event", event)
+            addProperty("sequence_id", sequenceId)
+        }
+        val notification = parser.parse(packet.toString(), subscription.id, subscription.baseUrl) ?: return
+        if (repository.commitNotificationEvent(notification)) dispatcher.dispatch(subscription, notification)
     }
 
     private fun handleMessage(remoteMessage: RemoteMessage) {
@@ -162,21 +191,20 @@ class FirebaseService : FirebaseMessagingService() {
         val attachmentExpires = data["attachment_expires"]?.toLongOrNull()?.nullIfZero()
         val attachmentUrl = data["attachment_url"]
         val sequenceId = data["sequence_id"]
-        val truncated = (data["truncated"] ?: "") == "1"
         if (id == null || topic == null || message == null || timestamp == null) {
-            Log.d(TAG, "Discarding unexpected message: from=${remoteMessage.from}, fcmprio=${remoteMessage.priority}, fcmprio_orig=${remoteMessage.originalPriority}, data=${data}")
+            Log.d(TAG, "Получено неполное событие FCM; обработка пропущена")
             return
         }
-        Log.d(TAG, "Received message: from=${remoteMessage.from}, fcmprio=${remoteMessage.priority}, fcmprio_orig=${remoteMessage.originalPriority}, data=${data}")
+        Log.d(TAG, "Получено сообщение FCM")
 
         CoroutineScope(job).launch {
-            val baseUrl = getString(R.string.app_base_url) // Everything from Firebase comes from main service URL!
-
-            // Check if notification was truncated and discard if it will (or likely already did) arrive via instant delivery
-            val subscription = repository.getSubscription(baseUrl, topic) ?: return@launch
-            if (truncated && subscription.instant) {
-                Log.d(TAG, "Discarding truncated message that did/will arrive via instant delivery: from=${remoteMessage.from}, fcmprio=${remoteMessage.priority}, fcmprio_orig=${remoteMessage.originalPriority}, data=${data}")
-                return@launch
+            repository.deliveryMutex.withLock {
+            val baseUrl = getString(R.string.app_base_url)
+            val subscription = repository.getSubscription(baseUrl, topic) ?: return@withLock
+            // Для instant FCM только будит сервис: порядок событий задаёт stream с replay.
+            if (subscription.instant) {
+                SubscriberServiceManager.refresh(this@FirebaseService)
+                return@withLock
             }
 
             // Add notification
@@ -213,8 +241,9 @@ class FirebaseService : FirebaseMessagingService() {
 
             val added = repository.addNotification(notification)
             if (added) {
-                Log.d(TAG, "Dispatching notification: from=${remoteMessage.from}, fcmprio=${remoteMessage.priority}, fcmprio_orig=${remoteMessage.originalPriority}, data=${data}")
+                Log.d(TAG, "Передаём подтверждённое сообщение FCM обработчику")
                 dispatcher.dispatch(subscription, notification)
+            }
             }
         }
     }
@@ -222,7 +251,7 @@ class FirebaseService : FirebaseMessagingService() {
     override fun onNewToken(token: String) {
         // Called if the FCM registration token is updated
         // We don't actually use or care about the token, since we're using topics
-        Log.d(TAG, "Registration token was updated: $token")
+        Log.d(TAG, "Токен регистрации FCM обновлён")
     }
 
     override fun onDestroy() {

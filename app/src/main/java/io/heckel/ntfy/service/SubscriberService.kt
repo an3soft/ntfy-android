@@ -33,7 +33,8 @@ import io.heckel.ntfy.util.isNetworkAvailable
 import io.heckel.ntfy.util.shortUrl
 import io.heckel.ntfy.util.topicUrl
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import java.util.concurrent.ConcurrentHashMap
@@ -67,14 +68,15 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class SubscriberService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
-    private var isServiceStarted = false
+    @Volatile private var isServiceStarted = false
+    private val lifecycleLock = Any()
     private val repository by lazy { (application as Application).repository }
     private val dispatcher by lazy { NotificationDispatcher(this, repository) }
     private val api by lazy { ApiService(this) }
     private val connections = ConcurrentHashMap<ConnectionId, Connection>()
     private var notificationManager: NotificationManager? = null
     private var serviceNotification: Notification? = null
-    private val refreshMutex = Mutex() // Ensure refreshConnections() is only run one at a time
+    private var lifecycleGeneration = 0L
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d(TAG, "onStartCommand executed with startId: $startId")
@@ -94,7 +96,8 @@ class SubscriberService : Service() {
                 else -> Log.w(TAG, "This should never happen. No action in the received intent")
             }
         } else {
-            Log.d(TAG, "with a null intent. It has been probably restarted by the system.")
+            Log.d(TAG, "Сервис восстановлен системой; запускаем подписки")
+            startService()
         }
         return START_STICKY // restart if system kills the service
     }
@@ -159,7 +162,10 @@ class SubscriberService : Service() {
             return
         }
         Log.d(TAG, "Starting the foreground service task")
-        isServiceStarted = true
+        synchronized(lifecycleLock) {
+            isServiceStarted = true
+            lifecycleGeneration++
+        }
         wakeLock = (getSystemService(POWER_SERVICE) as PowerManager).run {
             newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
         }
@@ -169,9 +175,20 @@ class SubscriberService : Service() {
     private fun stopService() {
         Log.d(TAG, "Stopping the foreground service")
 
-        // Cancelling all remaining jobs and open HTTP calls
-        connections.values.forEach { connection -> connection.close() }
-        connections.clear()
+        val retiring = synchronized(lifecycleLock) {
+            isServiceStarted = false
+            lifecycleGeneration++
+            connections.values.toList().also { list -> list.forEach { it.close() } }
+        }
+        // Общая очередь переживает экземпляр Service; новый запуск ждёт cleanup старого.
+        lifecycleScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            serviceLifecycleMutex.withLock {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    retiring.forEach { it.cancelAndJoin() }
+                    connections.entries.removeAll { it.value in retiring }
+                }
+            }
+        }
 
         // Releasing wake-lock and stopping ourselves
         try {
@@ -188,19 +205,15 @@ class SubscriberService : Service() {
             Log.d(TAG, "Service stopped without being started: ${e.message}")
         }
 
-        isServiceStarted = false
     }
 
     private fun refreshConnections() {
-        GlobalScope.launch(Dispatchers.IO) {
-            if (!refreshMutex.tryLock()) {
-                Log.d(TAG, "Refreshing subscriptions already in progress. Skipping.")
-                return@launch
-            }
-            try {
-                reallyRefreshConnections()
-            } finally {
-                refreshMutex.unlock()
+        val generation = synchronized(lifecycleLock) { lifecycleGeneration }
+        lifecycleScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            serviceLifecycleMutex.withLock {
+                if (isServiceStarted && synchronized(lifecycleLock) { lifecycleGeneration == generation }) {
+                    kotlinx.coroutines.withContext(Dispatchers.IO) { reallyRefreshConnections(generation) }
+                }
             }
         }
     }
@@ -209,7 +222,7 @@ class SubscriberService : Service() {
      * Start/stop connections based on the desired state
      * It is guaranteed that only one of function is run at a time (see mutex above).
      */
-    private suspend fun reallyRefreshConnections() {
+    private suspend fun reallyRefreshConnections(generation: Long) {
         // If the device has no network (airplane mode, offline, etc.), do NOT open connections.
         // Instead close any open connections and update the foreground notification, keeping the
         // foreground service ALIVE (see #1709). Stopping it here would force a fresh background
@@ -218,7 +231,7 @@ class SubscriberService : Service() {
         // again and we reconnect via the normal path below.
         if (!isNetworkAvailable(this)) {
             Log.d(TAG, "No network available, closing all connections and waiting for network")
-            connections.values.forEach { connection -> connection.close() }
+            connections.values.forEach { connection -> connection.cancelAndJoin() }
             connections.clear()
             val title = getString(R.string.channel_subscriber_notification_no_network_title)
             val text = getString(R.string.channel_subscriber_notification_no_network_text)
@@ -238,23 +251,20 @@ class SubscriberService : Service() {
                 // trigger a new connection, and close existing connections. We want to make sure that when the
                 // connection protocol (JSON/WS), the user or the custom headers are updated, that we kill existing
                 // connections and start new ones.
-                val credentialsHash = repository.getUser(baseUrl)?.let { "${it.username}:${it.password}".hashCode() } ?: 0
-                val headersHash = repository.getCustomHeaders(baseUrl)
-                    .sortedBy { "${it.name}:${it.value}" }
-                    .joinToString(",") { "${it.name}:${it.value}" }
-                    .hashCode()
-                val trustedCertsHash = repository.getTrustedCertificate(baseUrl)?.hashCode() ?: 0
-                val clientCertHash = repository.getClientCertificate(baseUrl)?.hashCode() ?: 0
+                val profile = repository.getServerProfile(baseUrl)
+                val endpoints = repository.getServerEndpoints(baseUrl)
                 val connectionForceReconnectVersion = repository.getConnectionForceReconnectVersion(baseUrl)
                 ConnectionId(
                     baseUrl = baseUrl,
                     topicsToSubscriptionIds = subs.associate { s -> s.topic to s.id },
                     connectionProtocol = connectionProtocol,
-                    credentialsHash = credentialsHash,
-                    headersHash = headersHash,
-                    trustedCertsHash = trustedCertsHash,
-                    clientCertHash = clientCertHash,
-                    connectionForceReconnectVersion = connectionForceReconnectVersion
+                    credentialsHash = 0,
+                    headersHash = 0,
+                    trustedCertsHash = 0,
+                    clientCertHash = 0,
+                    connectionForceReconnectVersion = connectionForceReconnectVersion,
+                    endpoints = endpoints,
+                    configRevision = profile.configRevision
                 )
             }
             .toSet()
@@ -274,26 +284,28 @@ class SubscriberService : Service() {
             return
         }
 
-        // Open new connections
-        newConnectionIds.forEach { connectionId ->
-            val serviceActive = { isServiceStarted }
-            val user = repository.getUser(connectionId.baseUrl)
-            val customHeaders = repository.getCustomHeaders(connectionId.baseUrl)
-            val connection = if (connectionId.connectionProtocol == Repository.CONNECTION_PROTOCOL_WS) {
-                val alarmManager = getSystemService(ALARM_SERVICE) as AlarmManager
-                val httpClient = HttpUtil.wsClient(this, connectionId.baseUrl)
-                WsConnection(connectionId, repository, httpClient, user, customHeaders, ::onConnectionDetailsChanged, ::onNotificationReceived, alarmManager)
-            } else {
-                JsonConnection(connectionId, repository, api, user, ::onConnectionDetailsChanged, ::onNotificationReceived, serviceActive)
-            }
-            connections[connectionId] = connection
-            connection.start()
-        }
-
-        // Close connections without subscriptions
+        // Завершение старой попытки — барьер перед открытием следующей.
         obsoleteConnectionIds.forEach { connectionId ->
-            val connection = connections.remove(connectionId)
-            connection?.close()
+            connections.remove(connectionId)?.cancelAndJoin()
+        }
+        if (!isServiceStarted || synchronized(lifecycleLock) { lifecycleGeneration != generation }) return
+        newConnectionIds.forEach { connectionId ->
+            val connection = FailoverConnection(
+                this, connectionId, repository, connectionId.endpoints,
+                ::onConnectionDetailsChanged, ::onNotificationReceived,
+                serviceActive = { isServiceStarted },
+                endpointListener = { active, attempted, failures ->
+                    repository.updateEndpointDetails(connectionId.baseUrl, active, attempted, failures)
+                }
+            )
+            repository.deliveryMutex.withLock {
+                synchronized(lifecycleLock) {
+                    if (isServiceStarted && lifecycleGeneration == generation) {
+                        connections[connectionId] = connection
+                        connection.start()
+                    }
+                }
+            }
         }
         // Update foreground service notification popup
         if (connections.isNotEmpty()) {
@@ -419,43 +431,27 @@ class SubscriberService : Service() {
         notificationManager?.notify(NOTIFICATION_CONNECTION_ALERT_ID, notification)
     }
 
-    private fun onNotificationReceived(subscription: Subscription, notification: io.heckel.ntfy.db.Notification) {
+    private suspend fun onNotificationReceived(subscription: Subscription, notification: io.heckel.ntfy.db.Notification) {
         // Wakelock while notifications are being dispatched
         // Wakelocks are reference counted by default so that should work neatly here
-        wakeLock?.acquire(NOTIFICATION_RECEIVED_WAKELOCK_TIMEOUT_MILLIS)
+        val notificationWakeLock = wakeLock
+        notificationWakeLock?.acquire(NOTIFICATION_RECEIVED_WAKELOCK_TIMEOUT_MILLIS)
 
-        val url = topicUrl(subscription.baseUrl, subscription.topic)
-        Log.d(TAG, "[$url] Received notification: $notification")
-        GlobalScope.launch(Dispatchers.IO) {
+        Log.d(TAG, "Получено событие подписки; передаём на последовательную обработку")
+        try {
             // This logic is (partially) duplicated in
             // - Android: SubscriberService::onNotificationReceived()
             // - Android: FirebaseService::onMessageReceived()
             // - Web app: hooks.js:handleNotification()
             // - Web app: sw.js:handleMessage(), sw.js:handleMessageClear(), ...
 
-            when (notification.event) {
-                ApiService.EVENT_MESSAGE_CLEAR -> {
-                    if (notification.sequenceId.isNotEmpty()) {
-                        repository.markAsReadBySequenceId(subscription.id, notification.sequenceId)
-                    }
-                    repository.updateLastNotificationId(subscription.id, notification.id)
+            repository.deliveryMutex.withLock {
+                if (repository.commitNotificationEvent(notification)) {
                     dispatcher.dispatch(subscription, notification)
-                }
-                ApiService.EVENT_MESSAGE_DELETE -> {
-                    if (notification.sequenceId.isNotEmpty()) {
-                        repository.markAsDeletedBySequenceId(subscription.id, notification.sequenceId)
-                    }
-                    repository.updateLastNotificationId(subscription.id, notification.id)
-                    dispatcher.dispatch(subscription, notification)
-                }
-                ApiService.EVENT_MESSAGE -> {
-                    val added = repository.addNotification(notification)
-                    if (added) {
-                        dispatcher.dispatch(subscription, notification)
-                    }
                 }
             }
-            wakeLock?.let { if (it.isHeld) { it.release() } }
+        } finally {
+            notificationWakeLock?.let { if (it.isHeld) { it.release() } }
         }
     }
 
@@ -554,6 +550,8 @@ class SubscriberService : Service() {
     }
 
     companion object {
+        private val serviceLifecycleMutex = Mutex()
+        private val lifecycleScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
         const val TAG = "NtfySubscriberService"
         const val SERVICE_START_WORKER_VERSION = BuildConfig.VERSION_CODE
         const val SERVICE_START_WORKER_WORK_NAME_PERIODIC = "NtfyAutoRestartWorkerPeriodic" // Do not change!

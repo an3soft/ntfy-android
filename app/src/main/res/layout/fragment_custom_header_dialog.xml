@@ -99,16 +99,20 @@
                 app:layout_constraintTop_toBottomOf="@id/custom_header_dialog_name_layout"
                 app:layout_constraintStart_toStartOf="parent"
                 app:layout_constraintEnd_toEndOf="parent"
-                android:layout_marginTop="10dp">
+                android:layout_marginTop="10dp"
+                android:saveEnabled="false"
+                app:endIconMode="password_toggle">
 
                 <com.google.android.material.textfield.TextInputEditText
                     android:id="@+id/custom_header_dialog_value"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:hint="@string/custom_headers_dialog_value_hint"
-                    android:importantForAutofill="no"
+                    android:importantForAutofill="noExcludeDescendants"
+                    android:saveEnabled="false"
+                    android:imeOptions="flagNoPersonalizedLearning"
                     android:maxLines="1"
-                    android:inputType="text"/>
+                    android:inputType="textPassword|textNoSuggestions"/>
 
             </com.google.android.material.textfield.TextInputLayout>
 

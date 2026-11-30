@@ -7,6 +7,7 @@ import android.os.Build
 import androidx.annotation.WorkerThread
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.edit
+import androidx.room.withTransaction
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MediatorLiveData
 import androidx.lifecycle.MutableLiveData
@@ -18,7 +19,87 @@ import io.heckel.ntfy.util.validUrl
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
-class Repository(private val sharedPrefs: SharedPreferences, database: Database) {
+class Repository(private val sharedPrefs: SharedPreferences, private val database: Database) {
+    private val serverDao = database.serverDao()
+    private val eventReceiptDao = database.eventReceiptDao()
+    val deliveryMutex = kotlinx.coroutines.sync.Mutex()
+    private val activeEndpoints = ConcurrentHashMap<String, String>()
+
+    suspend fun getCanonicalBaseUrl(url: String): String {
+        val normalized = try { io.heckel.ntfy.util.parseEndpointList(url).single() } catch (_: IllegalArgumentException) { url }
+        // Существующий ключ остаётся постоянным даже после удаления его URL из маршрутов.
+        return serverDao.get(url)?.canonicalBaseUrl ?: serverDao.canonical(normalized) ?: normalized
+    }
+
+    suspend fun ensureServerProfile(url: String): ServerProfile {
+        require(io.heckel.ntfy.util.parseEndpointList(url).size == 1) { "Укажите один адрес сервера" }
+        val key = getCanonicalBaseUrl(url)
+        database.withTransaction {
+            if (serverDao.ensure(ServerProfile(key, null, key)) != -1L) {
+                serverDao.insertEndpoints(listOf(ServerEndpoint(key, 0, key)))
+            }
+        }
+        return requireNotNull(serverDao.get(key))
+    }
+
+    suspend fun getEventReceipts(): List<EventReceipt> = eventReceiptDao.list()
+
+    suspend fun addEventReceipts(receipts: List<EventReceipt>) {
+        database.withTransaction { receipts.forEach { eventReceiptDao.add(it) } }
+    }
+
+    suspend fun <T> withBackupTransaction(block: suspend () -> T): T = database.withTransaction { block() }
+
+    suspend fun getServerProfiles(): List<ServerProfile> = serverDao.list()
+
+    suspend fun getServerProfile(url: String): ServerProfile = ensureServerProfile(url)
+
+    suspend fun getServerEndpoints(url: String): List<String> {
+        val profile = ensureServerProfile(url)
+        return serverDao.endpoints(profile.canonicalBaseUrl).map { it.url }
+    }
+
+    suspend fun saveServerProfile(profile: ServerProfile, endpoints: List<String>) {
+        val normalized = io.heckel.ntfy.util.parseEndpointList(endpoints.joinToString(";"))
+        io.heckel.ntfy.util.parseEndpointList(profile.canonicalBaseUrl)
+        io.heckel.ntfy.util.parseEndpointList(profile.publicBaseUrl)
+        database.withTransaction {
+            val keyOwner = serverDao.canonical(profile.canonicalBaseUrl)
+            require(keyOwner == null || keyOwner == profile.canonicalBaseUrl) { "Ключ сервера уже принадлежит другому профилю" }
+            normalized.forEach { endpoint ->
+                require(endpoint == profile.canonicalBaseUrl || serverDao.get(endpoint) == null) { "Адрес совпадает с ключом другого сервера" }
+                val owner = serverDao.canonical(endpoint)
+                require(owner == null || owner == profile.canonicalBaseUrl) { "Адрес уже принадлежит другому серверу" }
+                val aliasUser = userDao.get(endpoint)
+                require(endpoint == profile.canonicalBaseUrl || aliasUser == null) { "Для адреса уже сохранены отдельные учётные данные" }
+                if (userDao.get(profile.canonicalBaseUrl) != null) {
+                    require(customHeaderDao.get(endpoint).none { it.name.equals("Authorization", true) }) {
+                        "Пользовательский Authorization несовместим с авторизацией профиля"
+                    }
+                }
+            }
+            val old = serverDao.get(profile.canonicalBaseUrl)
+            serverDao.save(profile.copy(configRevision = (old?.configRevision ?: 0) + 1))
+            serverDao.clearEndpoints(profile.canonicalBaseUrl)
+            serverDao.insertEndpoints(normalized.mapIndexed { position, url -> ServerEndpoint(profile.canonicalBaseUrl, position, url) })
+            if (normalized != listOf(profile.canonicalBaseUrl)) {
+                subscriptionDao.enableInstant(profile.canonicalBaseUrl)
+            }
+        }
+        activeEndpoints.remove(profile.canonicalBaseUrl)
+    }
+
+    suspend fun touchServer(url: String) {
+        val profile = ensureServerProfile(url)
+        serverDao.touch(profile.canonicalBaseUrl)
+    }
+
+    fun setActiveEndpoint(canonical: String, endpoint: String?) {
+        if (endpoint == null) activeEndpoints.remove(canonical) else activeEndpoints[canonical] = endpoint
+    }
+
+    fun getActiveEndpoint(canonical: String): String? = activeEndpoints[canonical]
+
     private val subscriptionDao = database.subscriptionDao()
     private val notificationDao = database.notificationDao()
     private val userDao = database.userDao()
@@ -71,7 +152,7 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
     @Suppress("RedundantSuspendModifier")
     @WorkerThread
     suspend fun getSubscription(baseUrl: String, topic: String): Subscription? {
-        return toSubscription(subscriptionDao.get(baseUrl, topic))
+        return toSubscription(subscriptionDao.get(getCanonicalBaseUrl(baseUrl), topic))
     }
 
     @Suppress("RedundantSuspendModifier")
@@ -83,13 +164,19 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
     @Suppress("RedundantSuspendModifier")
     @WorkerThread
     suspend fun addSubscription(subscription: Subscription) {
-        subscriptionDao.add(subscription)
+        val profile = ensureServerProfile(subscription.baseUrl)
+        val endpoints = getServerEndpoints(profile.canonicalBaseUrl)
+        subscriptionDao.add(subscription.copy(baseUrl = profile.canonicalBaseUrl,
+            instant = subscription.instant || endpoints != listOf(profile.canonicalBaseUrl)))
     }
 
     @Suppress("RedundantSuspendModifier")
     @WorkerThread
     suspend fun updateSubscription(subscription: Subscription) {
-        subscriptionDao.update(subscription)
+        val key = getCanonicalBaseUrl(subscription.baseUrl)
+        val endpoints = getServerEndpoints(key)
+        subscriptionDao.update(subscription.copy(baseUrl = key,
+            instant = subscription.instant || endpoints != listOf(key)))
     }
 
     fun updateSubscriptionIcon(subscriptionId: Long, icon: String?) {
@@ -99,9 +186,17 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
     @Suppress("RedundantSuspendModifier")
     @WorkerThread
     suspend fun removeSubscription(subscription: Subscription) {
+        eventReceiptDao.removeAll(subscription.id)
         notificationDao.removeAll(subscription.id)
         subscriptionDao.remove(subscription.id)
         updateConnectionDetails(subscription.baseUrl, ConnectionState.NOT_APPLICABLE)
+    }
+
+    suspend fun restoreNotificationSnapshot(notification: Notification) {
+        database.withTransaction {
+            notificationDao.add(notification)
+            eventReceiptDao.add(EventReceipt(notification.subscriptionId, notification.id))
+        }
     }
 
     suspend fun getNotifications(): List<Notification> {
@@ -135,17 +230,34 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
     @Suppress("RedundantSuspendModifier")
     @WorkerThread
     suspend fun addNotification(notification: Notification): Boolean {
-        val maybeExistingNotification = notificationDao.get(notification.id)
-        if (maybeExistingNotification != null || notification.event != ApiService.EVENT_MESSAGE) {
-            return false
+        if (notification.event != ApiService.EVENT_MESSAGE) return false
+        return commitNotificationEvent(notification)
+    }
+
+    suspend fun commitNotificationEvent(notification: Notification): Boolean = database.withTransaction {
+        if (subscriptionDao.get(notification.subscriptionId) == null) return@withTransaction false
+        if (eventReceiptDao.add(EventReceipt(notification.subscriptionId, notification.id)) == -1L) {
+            return@withTransaction false
         }
-        // Mark old notifications with the same sequence ID as deleted (this is an update to an existing sequence)
-        if (notification.sequenceId.isNotEmpty()) {
-            notificationDao.markAsDeletedBySequenceId(notification.subscriptionId, notification.sequenceId)
+        val subscriptionId = notification.subscriptionId
+        when (notification.event) {
+            ApiService.EVENT_MESSAGE -> {
+                if (notificationDao.get(notification.id, subscriptionId) != null) return@withTransaction false
+                if (notification.sequenceId.isNotEmpty()) {
+                    notificationDao.markAsDeletedBySequenceId(subscriptionId, notification.sequenceId)
+                }
+                notificationDao.add(notification)
+            }
+            ApiService.EVENT_MESSAGE_CLEAR -> if (notification.sequenceId.isNotEmpty()) {
+                notificationDao.markAsReadBySequenceId(subscriptionId, notification.sequenceId)
+            }
+            ApiService.EVENT_MESSAGE_DELETE -> if (notification.sequenceId.isNotEmpty()) {
+                notificationDao.markAsDeletedBySequenceId(subscriptionId, notification.sequenceId)
+            }
+            else -> return@withTransaction false
         }
-        subscriptionDao.updateLastNotificationId(notification.subscriptionId, notification.id)
-        notificationDao.add(notification)
-        return true
+        subscriptionDao.updateLastNotificationId(subscriptionId, notification.id)
+        true
     }
 
     fun updateNotification(notification: Notification) {
@@ -205,20 +317,41 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
         return userDao.listFlow().asLiveData()
     }
 
+    private suspend fun validateUser(user: User): User {
+        user.validate()
+        val profile = ensureServerProfile(user.baseUrl)
+        getServerEndpoints(profile.canonicalBaseUrl).forEach { endpoint ->
+            require(customHeaderDao.get(endpoint).none { it.name.equals("Authorization", true) }) {
+                "Пользовательский Authorization несовместим с авторизацией профиля"
+            }
+        }
+        return user.copy(baseUrl = profile.canonicalBaseUrl)
+    }
+
     suspend fun addUser(user: User) {
-        userDao.insert(user)
+        database.withTransaction {
+            val normalized = validateUser(user)
+            userDao.insert(normalized)
+            serverDao.touch(normalized.baseUrl)
+        }
     }
 
     suspend fun updateUser(user: User) {
-        userDao.update(user)
+        database.withTransaction {
+            val normalized = validateUser(user)
+            userDao.update(normalized)
+            serverDao.touch(normalized.baseUrl)
+        }
     }
 
-    suspend fun getUser(baseUrl: String): User? {
-        return userDao.get(baseUrl)
-    }
+    suspend fun getUser(baseUrl: String): User? = userDao.get(getCanonicalBaseUrl(baseUrl))
 
     suspend fun deleteUser(baseUrl: String) {
-        userDao.delete(baseUrl)
+        val key = getCanonicalBaseUrl(baseUrl)
+        database.withTransaction {
+            userDao.delete(key)
+            touchServer(key)
+        }
     }
 
     // Trusted certificates
@@ -233,10 +366,12 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
 
     suspend fun addTrustedCertificate(baseUrl: String, pem: String) {
         trustedCertificateDao.insert(TrustedCertificate(baseUrl, pem))
+        touchServer(baseUrl)
     }
 
     suspend fun removeTrustedCertificate(baseUrl: String) {
         trustedCertificateDao.delete(baseUrl)
+        touchServer(baseUrl)
     }
 
     // Client certificates
@@ -251,10 +386,12 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
 
     suspend fun addClientCertificate(baseUrl: String, p12Base64: String, password: String) {
         clientCertificateDao.insert(ClientCertificate(baseUrl, p12Base64, password))
+        touchServer(baseUrl)
     }
 
     suspend fun removeClientCertificate(baseUrl: String) {
         clientCertificateDao.delete(baseUrl)
+        touchServer(baseUrl)
     }
 
     fun getPollWorkerVersion(): Int {
@@ -492,17 +629,37 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
         return customHeaderDao.get(baseUrl)
     }
 
+    private suspend fun validateHeader(header: CustomHeader, replacing: CustomHeader? = null) {
+        okhttp3.Headers.Builder().add(header.name, header.value).build()
+        if (header.name.equals("Authorization", true)) {
+            require(getUser(header.baseUrl) == null) { "Authorization несовместим с авторизацией профиля" }
+            require(customHeaderDao.get(header.baseUrl).none {
+                it.name.equals("Authorization", true) && it != replacing
+            }) { "Для адреса уже задан Authorization" }
+        }
+    }
+
     suspend fun addCustomHeader(header: CustomHeader) {
-        customHeaderDao.insert(header)
+        database.withTransaction {
+            validateHeader(header)
+            customHeaderDao.insert(header)
+            touchServer(header.baseUrl)
+        }
     }
 
     suspend fun updateCustomHeader(oldHeader: CustomHeader, newHeader: CustomHeader) {
-        customHeaderDao.delete(oldHeader.baseUrl, oldHeader.name)
-        customHeaderDao.insert(newHeader)
+        database.withTransaction {
+            validateHeader(newHeader, oldHeader)
+            customHeaderDao.delete(oldHeader.baseUrl, oldHeader.name)
+            customHeaderDao.insert(newHeader)
+            touchServer(oldHeader.baseUrl)
+            touchServer(newHeader.baseUrl)
+        }
     }
 
     suspend fun deleteCustomHeader(header: CustomHeader) {
         customHeaderDao.delete(header.baseUrl, header.name)
+        touchServer(header.baseUrl)
     }
 
     fun isGlobalMuted(): Boolean {
@@ -607,7 +764,8 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
             current != null && current.disconnectedSince > 0L -> current.disconnectedSince // preserve episode start
             else -> System.currentTimeMillis() // first tick of a new disconnection episode
         }
-        val details = ConnectionDetails(state, error, nextRetryTime, disconnectedSince)
+        val details = ConnectionDetails(state, error, nextRetryTime, disconnectedSince,
+            current?.activeEndpoint, current?.attemptedEndpoint, current?.endpointFailures.orEmpty())
         if (current != details) {
             if (state == ConnectionState.NOT_APPLICABLE && error == null) {
                 connectionDetails.remove(baseUrl)
@@ -617,6 +775,13 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
             connectionDetailsLiveData.postValue(connectionDetails.toMap())
             Log.d(TAG, "Connection details updated for $baseUrl: state=$state, error=${error?.message}, nextRetry=$nextRetryTime")
         }
+    }
+
+    fun updateEndpointDetails(baseUrl: String, active: String?, attempted: String?, failures: List<io.heckel.ntfy.service.EndpointFailure>) {
+        connectionDetails.compute(baseUrl) { _, old ->
+            (old ?: ConnectionDetails()).copy(activeEndpoint = active, attemptedEndpoint = attempted, endpointFailures = failures.toList())
+        }
+        connectionDetailsLiveData.postValue(connectionDetails.toMap())
     }
 
     fun getConnectionDetailsLiveData(): LiveData<Map<String, ConnectionDetails>> {

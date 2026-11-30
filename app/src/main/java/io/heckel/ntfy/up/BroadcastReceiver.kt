@@ -41,7 +41,7 @@ class BroadcastReceiver : android.content.BroadcastReceiver() {
         val app = context.applicationContext as Application
         val repository = app.repository
         val distributor = Distributor(app)
-        Log.d(TAG, "REGISTER received for app $appId (connectorToken=$connectorToken)")
+        Log.d(TAG, "Получен запрос регистрации UnifiedPush")
         if (!repository.getUnifiedPushEnabled()) {
             Log.w(TAG, "Refusing registration because 'EnableUP' is disabled")
             // Action required: tell the app to not try again before an action as be done manuall by the user
@@ -63,11 +63,12 @@ class BroadcastReceiver : android.content.BroadcastReceiver() {
                 val existingSubscription = repository.getSubscriptionByConnectorToken(connectorToken)
                 if (existingSubscription != null) {
                     if (existingSubscription.upAppId == appId) {
-                        val endpoint = topicUrlUp(existingSubscription.baseUrl, existingSubscription.topic)
-                        Log.d(TAG, "Subscription with connectorToken $connectorToken exists. Sending endpoint $endpoint.")
+                        val profile = repository.getServerProfile(existingSubscription.baseUrl)
+                        val endpoint = topicUrlUp(profile.publicBaseUrl, existingSubscription.topic)
+                        Log.d(TAG, "Существующая подписка UnifiedPush: отправка endpoint")
                         distributor.sendEndpoint(appId, connectorToken, endpoint)
                     } else {
-                        Log.d(TAG, "Subscription with connectorToken $connectorToken exists for a different app. Refusing registration.")
+                        Log.d(TAG, "Подписка UnifiedPush уже связана с другим приложением")
                         // Internal_error: try again with a new token
                         distributor.sendRegistrationFailed(appId, connectorToken, FailedReason.INTERNAL_ERROR)
                     }
@@ -77,7 +78,8 @@ class BroadcastReceiver : android.content.BroadcastReceiver() {
                 // Add subscription
                 val baseUrl = repository.getDefaultBaseUrl() ?: context.getString(R.string.app_base_url)
                 val topic = UP_PREFIX + randomString(TOPIC_RANDOM_ID_LENGTH)
-                val endpoint = topicUrlUp(baseUrl, topic)
+                val profile = repository.getServerProfile(baseUrl)
+                val endpoint = topicUrlUp(profile.publicBaseUrl, topic)
                 val subscription = Subscription(
                     id = randomSubscriptionId(),
                     baseUrl = baseUrl,
@@ -97,7 +99,7 @@ class BroadcastReceiver : android.content.BroadcastReceiver() {
                     newCount = 0,
                     lastActive = Date().time/1000
                 )
-                Log.d(TAG, "Adding subscription with for app $appId (connectorToken $connectorToken): $subscription")
+                Log.d(TAG, "Добавление подписки UnifiedPush для приложения")
                 try {
                     // Note, this may fail due to a SQL constraint exception, see https://github.com/binwiederhier/ntfy/issues/185
                     repository.addSubscription(subscription)
@@ -198,7 +200,7 @@ class BroadcastReceiver : android.content.BroadcastReceiver() {
         val app = context.applicationContext as Application
         val repository = app.repository
         val distributor = Distributor(app)
-        Log.d(TAG, "UNREGISTER received (connectorToken=$connectorToken)")
+        Log.d(TAG, "Получен запрос отмены регистрации UnifiedPush")
         GlobalScope.launch(Dispatchers.IO) {
             // We're doing all of this inside a critical section, because of possible races.
             // See https://github.com/binwiederhier/ntfy/issues/230 for details.
@@ -206,12 +208,12 @@ class BroadcastReceiver : android.content.BroadcastReceiver() {
             mutex.withLock {
                 val existingSubscription = repository.getSubscriptionByConnectorToken(connectorToken)
                 if (existingSubscription == null) {
-                    Log.d(TAG, "Subscription with connectorToken $connectorToken does not exist. Ignoring.")
+                    Log.d(TAG, "Подписка UnifiedPush не найдена, запрос отмены проигнорирован")
                     return@launch
                 }
 
                 // Remove subscription
-                Log.d(TAG, "Removing subscription ${existingSubscription.id} with connectorToken $connectorToken")
+                Log.d(TAG, "Удаление подписки UnifiedPush")
                 repository.removeSubscription(existingSubscription)
                 existingSubscription.upAppId?.let { appId -> distributor.sendUnregistered(appId, connectorToken) }
 

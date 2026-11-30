@@ -99,7 +99,10 @@ data class ConnectionDetails(
     val state: ConnectionState = ConnectionState.NOT_APPLICABLE,
     val error: Throwable? = null,
     val nextRetryTime: Long = 0L,
-    val disconnectedSince: Long = 0L // ms timestamp we last left CONNECTED (0 = connected); drives the connection-lost alert
+    val disconnectedSince: Long = 0L,
+    val activeEndpoint: String? = null,
+    val attemptedEndpoint: String? = null,
+    val endpointFailures: List<io.heckel.ntfy.service.EndpointFailure> = emptyList()
 ) {
     fun getStackTraceString(): String {
         return error?.stackTraceToString() ?: ""
@@ -260,10 +263,46 @@ class Converters {
 data class User(
     @PrimaryKey @ColumnInfo(name = "baseUrl") val baseUrl: String,
     @ColumnInfo(name = "username") val username: String,
-    @ColumnInfo(name = "password") val password: String
+    @ColumnInfo(name = "password") val password: String,
+    @ColumnInfo(defaultValue = "'basic'") val authType: String = "basic",
+    val token: String? = null
 ) {
-    override fun toString(): String = username
+    fun validate() {
+        when (authType) {
+            "basic" -> require(username.isNotEmpty() && password.isNotEmpty() && token == null) {
+                "Не заполнены имя пользователя или пароль"
+            }
+            "token" -> require(username.isEmpty() && password.isEmpty() && !token.isNullOrEmpty() && token.all { it.code in 33..126 }) {
+                "Токен пуст или содержит недопустимые символы"
+            }
+            else -> throw IllegalArgumentException("Неизвестный тип авторизации")
+        }
+    }
+
+    override fun toString(): String = if (authType == "token") "Авторизация по токену" else username
 }
+
+@Entity
+data class ServerProfile(
+    @PrimaryKey val canonicalBaseUrl: String,
+    val displayName: String?,
+    val publicBaseUrl: String,
+    @ColumnInfo(defaultValue = "0") val configRevision: Long = 0
+)
+
+@Entity(
+    primaryKeys = ["canonicalBaseUrl", "position"],
+    indices = [Index(value = ["url"], unique = true)],
+    foreignKeys = [androidx.room.ForeignKey(
+        entity = ServerProfile::class, parentColumns = ["canonicalBaseUrl"],
+        childColumns = ["canonicalBaseUrl"], onDelete = androidx.room.ForeignKey.CASCADE
+    )]
+)
+data class ServerEndpoint(val canonicalBaseUrl: String, val position: Int, val url: String)
+
+/** Квитанции сохраняют дедупликацию даже после удаления содержимого уведомления. */
+@Entity(primaryKeys = ["subscriptionId", "eventId"])
+data class EventReceipt(val subscriptionId: Long, val eventId: String)
 
 @Entity(tableName = "TrustedCertificate")
 data class TrustedCertificate(
@@ -299,7 +338,7 @@ data class LogEntry(
 }
 
 @androidx.room.Database(
-    version = 18,
+    version = 21,
     entities = [
         Subscription::class,
         Notification::class,
@@ -307,7 +346,10 @@ data class LogEntry(
         LogEntry::class,
         CustomHeader::class,
         TrustedCertificate::class,
-        ClientCertificate::class
+        ClientCertificate::class,
+        ServerProfile::class,
+        ServerEndpoint::class,
+        EventReceipt::class
    ]
 )
 @TypeConverters(Converters::class)
@@ -319,6 +361,8 @@ abstract class Database : RoomDatabase() {
     abstract fun logDao(): LogDao
     abstract fun trustedCertificateDao(): TrustedCertificateDao
     abstract fun clientCertificateDao(): ClientCertificateDao
+    abstract fun serverDao(): ServerDao
+    abstract fun eventReceiptDao(): EventReceiptDao
 
     companion object {
         @Volatile
@@ -345,7 +389,7 @@ abstract class Database : RoomDatabase() {
                     .addMigrations(MIGRATION_15_16)
                     .addMigrations(MIGRATION_16_17)
                     .addMigrations(MIGRATION_17_18)
-                    .fallbackToDestructiveMigration(true)
+                    .addMigrations(MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21)
                     .build()
                 this.instance = instance
                 instance
@@ -479,6 +523,30 @@ abstract class Database : RoomDatabase() {
             }
         }
 
+        val MIGRATION_20_21 = object : Migration(20, 21) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS EventReceipt (subscriptionId INTEGER NOT NULL, eventId TEXT NOT NULL, PRIMARY KEY(subscriptionId, eventId))")
+                db.execSQL("INSERT OR IGNORE INTO EventReceipt SELECT subscriptionId, id FROM Notification")
+            }
+        }
+
+        val MIGRATION_18_19 = object : Migration(18, 19) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE User ADD COLUMN authType TEXT NOT NULL DEFAULT 'basic'")
+                db.execSQL("ALTER TABLE User ADD COLUMN token TEXT")
+            }
+        }
+
+        val MIGRATION_19_20 = object : Migration(19, 20) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS ServerProfile (canonicalBaseUrl TEXT NOT NULL, displayName TEXT, publicBaseUrl TEXT NOT NULL, configRevision INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(canonicalBaseUrl))")
+                db.execSQL("CREATE TABLE IF NOT EXISTS ServerEndpoint (canonicalBaseUrl TEXT NOT NULL, position INTEGER NOT NULL, url TEXT NOT NULL, PRIMARY KEY(canonicalBaseUrl, position), FOREIGN KEY(canonicalBaseUrl) REFERENCES ServerProfile(canonicalBaseUrl) ON UPDATE NO ACTION ON DELETE CASCADE)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_ServerEndpoint_url ON ServerEndpoint(url)")
+                db.execSQL("INSERT OR IGNORE INTO ServerProfile (canonicalBaseUrl, displayName, publicBaseUrl, configRevision) SELECT baseUrl, NULL, baseUrl, 0 FROM (SELECT baseUrl FROM Subscription UNION SELECT baseUrl FROM User UNION SELECT baseUrl FROM CustomHeader UNION SELECT baseUrl FROM TrustedCertificate UNION SELECT baseUrl FROM ClientCertificate) WHERE baseUrl <> ''")
+                db.execSQL("INSERT OR IGNORE INTO ServerEndpoint (canonicalBaseUrl, position, url) SELECT canonicalBaseUrl, 0, canonicalBaseUrl FROM ServerProfile")
+            }
+        }
+
         private val MIGRATION_17_18 = object : Migration(17, 18) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE Notification ADD COLUMN sequenceId TEXT NOT NULL DEFAULT ''")
@@ -575,6 +643,9 @@ interface SubscriptionDao {
     """)
     fun getLastNotificationId(subscriptionIds: Collection<Long>): String?
 
+    @Query("UPDATE Subscription SET instant = 1 WHERE baseUrl = :baseUrl")
+    suspend fun enableInstant(baseUrl: String)
+
     @Query("UPDATE subscription SET icon = :icon WHERE id = :subscriptionId")
     fun updateSubscriptionIcon(subscriptionId: Long, icon: String?)
 
@@ -613,13 +684,16 @@ interface NotificationDao {
     fun clearIconUri(uri: String)
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
-    fun add(notification: Notification)
+    fun add(notification: Notification): Long
 
     @Update(onConflict = OnConflictStrategy.IGNORE)
     fun update(notification: Notification)
 
     @Query("SELECT * FROM notification WHERE id = :notificationId")
     fun get(notificationId: String): Notification?
+
+    @Query("SELECT * FROM notification WHERE id = :notificationId AND subscriptionId = :subscriptionId")
+    fun get(notificationId: String, subscriptionId: Long): Notification?
 
     @Query("UPDATE notification SET notificationId = 0 WHERE subscriptionId = :subscriptionId")
     fun markAllAsRead(subscriptionId: Long)
@@ -647,6 +721,48 @@ interface NotificationDao {
 
     @Query("DELETE FROM notification WHERE subscriptionId = :subscriptionId")
     fun removeAll(subscriptionId: Long)
+}
+
+@Dao
+interface EventReceiptDao {
+    @Query("SELECT * FROM EventReceipt")
+    suspend fun list(): List<EventReceipt>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    fun add(receipt: EventReceipt): Long
+
+    @Query("DELETE FROM EventReceipt WHERE subscriptionId = :subscriptionId")
+    fun removeAll(subscriptionId: Long)
+}
+
+@Dao
+interface ServerDao {
+    @Query("SELECT * FROM ServerProfile ORDER BY canonicalBaseUrl")
+    suspend fun list(): List<ServerProfile>
+
+    @Query("SELECT * FROM ServerProfile WHERE canonicalBaseUrl = :key")
+    suspend fun get(key: String): ServerProfile?
+
+    @Query("SELECT canonicalBaseUrl FROM ServerEndpoint WHERE url = :url")
+    suspend fun canonical(url: String): String?
+
+    @Query("SELECT * FROM ServerEndpoint WHERE canonicalBaseUrl = :key ORDER BY position")
+    suspend fun endpoints(key: String): List<ServerEndpoint>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun ensure(profile: ServerProfile): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun save(profile: ServerProfile)
+
+    @Insert
+    suspend fun insertEndpoints(endpoints: List<ServerEndpoint>)
+
+    @Query("DELETE FROM ServerEndpoint WHERE canonicalBaseUrl = :key")
+    suspend fun clearEndpoints(key: String)
+
+    @Query("UPDATE ServerProfile SET configRevision = configRevision + 1 WHERE canonicalBaseUrl = :key")
+    suspend fun touch(key: String)
 }
 
 @Dao

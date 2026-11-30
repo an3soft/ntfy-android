@@ -81,9 +81,15 @@ fun shortUrl(url: String) = url
 
 fun extractBaseUrl(url: String): String {
     val httpUrl = url.toHttpUrlOrNull() ?: return ""
-    val schemeAndHost = "${httpUrl.scheme}://${httpUrl.host}"
-    val maybePort = if (httpUrl.port != 80 && httpUrl.port != 443) ":${httpUrl.port}" else ""
-    return schemeAndHost + maybePort
+    return httpUrl.newBuilder()
+        .username("")
+        .password("")
+        .encodedPath("/")
+        .query(null)
+        .fragment(null)
+        .build()
+        .toString()
+        .removeSuffix("/")
 }
 
 fun splitTopicUrl(topicUrl: String): Pair<String, String> {
