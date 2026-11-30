@@ -296,6 +296,7 @@ class SubscriberService : Service() {
                 serviceActive = { isServiceStarted },
                 endpointListener = { active, attempted, failures ->
                     repository.updateEndpointDetails(connectionId.baseUrl, active, attempted, failures)
+                    refreshConnectionNotification()
                 }
             )
             repository.deliveryMutex.withLock {
@@ -333,11 +334,13 @@ class SubscriberService : Service() {
             }
             serviceNotification = createNotification(title, text)
             notificationManager?.notify(NOTIFICATION_SERVICE_ID, serviceNotification)
+            refreshConnectionNotification()
         }
     }
 
     private fun onConnectionDetailsChanged(baseUrl: String, state: ConnectionState, throwable: Throwable?, nextRetryTime: Long) {
         repository.updateConnectionDetails(baseUrl, state, throwable, nextRetryTime)
+        refreshConnectionNotification()
         if (state == ConnectionState.CONNECTED) {
             maybeAutoDismissConnectionAlert()
         } else if (throwable != null) {
@@ -469,6 +472,14 @@ class SubscriberService : Service() {
         return notificationManager
     }
 
+    private fun refreshConnectionNotification() {
+        if (!isServiceStarted) return
+        val text = connectionStatusText(repository.getConnectionDetails())
+        if (text.isEmpty()) return
+        serviceNotification = createNotification(getString(R.string.channel_subscriber_notification_title), text)
+        notificationManager?.notify(NOTIFICATION_SERVICE_ID, serviceNotification)
+    }
+
     private fun createNotification(title: String, text: String): Notification {
         val pendingIntent: PendingIntent = Intent(this, MainActivity::class.java).let { notificationIntent ->
             PendingIntent.getActivity(this, 0, notificationIntent, PendingIntent.FLAG_IMMUTABLE)
@@ -478,6 +489,8 @@ class SubscriberService : Service() {
             .setColor(Colors.notificationIcon(this))
             .setContentTitle(title)
             .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setOnlyAlertOnce(true)
             .setContentIntent(pendingIntent)
             .setSound(null)
             .setShowWhen(false) // Don't show date/time

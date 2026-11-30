@@ -38,6 +38,7 @@ class AddFragment : DialogFragment(), TrustedCertificateFragment.TrustedCertific
     private lateinit var subscribeListener: SubscribeListener
     private lateinit var appBaseUrl: String
     private var defaultBaseUrl: String? = null
+    private var subscriptionServerChoice = SubscriptionServerChoice(emptyList())
     private var subscribeValidationJob: Job? = null
 
     private lateinit var toolbar: MaterialToolbar
@@ -155,20 +156,18 @@ class AddFragment : DialogFragment(), TrustedCertificateFragment.TrustedCertific
             subscribeInstantDeliveryBox.visibility = View.GONE
         }
 
-        // Add baseUrl auto-complete behavior
+        // В списке отображаются публичные адреса всех сохранённых профилей.
         lifecycleScope.launch(Dispatchers.IO) {
-            val baseUrlsRaw = (repository.getSubscriptions().map { it.baseUrl } +
-                repository.getServerProfiles().map { it.canonicalBaseUrl })
-                .distinct()
-                .filterNot { it == appBaseUrl }
-            val baseUrls = if (defaultBaseUrl != null) {
-                (baseUrlsRaw.filterNot { it == defaultBaseUrl } + appBaseUrl).sorted()
-            } else {
-                baseUrlsRaw.sorted()
-            }
-            val activity = activity ?: return@launch // We may have pressed "Cancel"
+            val profiles = repository.getServerProfiles()
+            val choices = SubscriptionServerChoice(profiles)
+            val defaultCanonical = repository.getCanonicalBaseUrl(defaultBaseUrl ?: appBaseUrl)
+            val defaultPublicUrl = profiles.firstOrNull { it.canonicalBaseUrl == defaultCanonical }?.publicBaseUrl
+            val activity = activity ?: return@launch // Диалог уже мог быть закрыт.
             activity.runOnUiThread {
-                initBaseUrlDropdown(baseUrls, subscribeBaseUrlText, subscribeBaseUrlLayout)
+                // Единственный пункт заполняет поле и вызывает слушателей уже при инициализации.
+                subscriptionServerChoice = choices
+                subscribeBaseUrlText.hint = defaultPublicUrl ?: defaultBaseUrl ?: appBaseUrl
+                initBaseUrlDropdown(choices.labels, subscribeBaseUrlText, subscribeBaseUrlLayout)
             }
         }
 
@@ -468,7 +467,7 @@ class AddFragment : DialogFragment(), TrustedCertificateFragment.TrustedCertific
 
     private fun getBaseUrl(): String {
         return if (subscribeUseAnotherServerCheckbox.isChecked) {
-            subscribeBaseUrlText.text.toString()
+            subscriptionServerChoice.baseUrl(subscribeBaseUrlText.text.toString())
         } else {
             return defaultBaseUrl ?: appBaseUrl
         }
