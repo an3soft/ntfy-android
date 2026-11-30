@@ -19,7 +19,9 @@ import io.heckel.ntfy.R
 import io.heckel.ntfy.db.Repository
 import io.heckel.ntfy.util.AfterChangedTextWatcher
 import io.heckel.ntfy.util.CertUtil
-import io.heckel.ntfy.util.validUrl
+import io.heckel.ntfy.util.parseCertificateEndpoints
+import io.heckel.ntfy.service.SubscriberServiceManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -153,7 +155,14 @@ class TrustedCertificateFragment : DialogFragment() {
                     true
                 }
                 R.id.trusted_certificate_action_trust -> {
-                    trustCertificate()
+                    if (mode == Mode.VIEW) {
+                        if (cert != null) {
+                            mode = Mode.ADD
+                            baseUrlText.setText(baseUrl)
+                            trustMenuItem.setTitle(R.string.trusted_certificate_dialog_button_trust)
+                            showPage1()
+                        }
+                    } else trustCertificate()
                     true
                 }
                 R.id.trusted_certificate_action_delete -> {
@@ -189,6 +198,10 @@ class TrustedCertificateFragment : DialogFragment() {
         // Validate input when typing
         val textWatcher = AfterChangedTextWatcher { validatePage1() }
         baseUrlText.addTextChangedListener(textWatcher)
+        baseUrlLayout.hint = "Адреса HTTPS через ;"
+        baseUrlLayout.placeholderText = "https://192.168.0.10:8310;https://some.net:8310"
+        view.findViewById<TextView>(R.id.trusted_certificate_page1_description).text =
+            "Укажите все адреса, для которых вы доверяете этому сертификату. LAN и WAN добавляются явно; на другие адреса доверие не переносится."
 
         when (mode) {
             Mode.UNKNOWN -> setupUnknownMode()
@@ -229,7 +242,8 @@ class TrustedCertificateFragment : DialogFragment() {
         page1Layout.isVisible = false
         page2Layout.isVisible = true
         nextMenuItem.isVisible = false
-        trustMenuItem.isVisible = false
+        trustMenuItem.isVisible = true
+        trustMenuItem.title = "Добавить адреса"
         deleteMenuItem.isVisible = true
 
         descriptionText.setText(R.string.trusted_certificate_dialog_description_view)
@@ -292,18 +306,20 @@ class TrustedCertificateFragment : DialogFragment() {
 
     private fun validatePage1() {
         val url = baseUrlText.text?.toString()?.trim() ?: ""
-        nextMenuItem.isEnabled = validUrl(url)
+        nextMenuItem.isEnabled = runCatching { parseCertificateEndpoints(url) }.isSuccess
     }
 
     private fun nextClicked() {
         val url = baseUrlText.text?.toString()?.trim() ?: ""
 
-        if (!validUrl(url)) {
-            showError(getString(R.string.trusted_certificate_dialog_error_invalid_url))
+        val endpoints = try {
+            parseCertificateEndpoints(url)
+        } catch (e: IllegalArgumentException) {
+            showError(e.message ?: "Некорректные адреса HTTPS")
             return
         }
 
-        baseUrl = url
+        baseUrl = endpoints.joinToString(";")
         errorText.isVisible = false
         showPage2()
     }
@@ -354,15 +370,24 @@ class TrustedCertificateFragment : DialogFragment() {
     private fun trustCertificate() {
         val certificate = cert ?: return
         val url = baseUrl ?: return
-        lifecycleScope.launch(Dispatchers.IO) {
-            val pem = CertUtil.encodeCertificateToPem(certificate)
-            repository.addTrustedCertificate(url, pem)
-            withContext(Dispatchers.Main) {
+        trustMenuItem.isEnabled = false
+        lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val pem = CertUtil.encodeCertificateToPem(certificate)
+                    repository.addTrustedCertificateForEndpoints(parseCertificateEndpoints(url), pem)
+                }
+                SubscriberServiceManager.refresh(requireContext())
                 if (mode == Mode.ADD) {
                     Toast.makeText(context, R.string.common_certificate_added_toast, Toast.LENGTH_SHORT).show()
                 }
                 listener?.onCertificateTrusted(certificate)
                 dismiss()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                trustMenuItem.isEnabled = true
+                Toast.makeText(context, e.message ?: "Не удалось сохранить сертификат", Toast.LENGTH_LONG).show()
             }
         }
     }

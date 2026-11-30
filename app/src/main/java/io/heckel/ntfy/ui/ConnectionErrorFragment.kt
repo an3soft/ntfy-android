@@ -196,48 +196,15 @@ class ConnectionErrorFragment : DialogFragment() {
 
         val details = connectionDetails[baseUrl]
         if (details != null && details.hasError()) {
-            errorTextView.text = when {
-                details.isConnectionRefused() -> getString(R.string.connection_error_dialog_connection_refused)
-                details.isWebSocketNotSupported() -> getString(R.string.connection_error_dialog_websocket_not_supported)
-                details.isNotAuthorized() -> getString(R.string.connection_error_dialog_not_authorized)
-                else -> getErrorDisplayText(details.error)
-            }
+            errorTextView.text = connectionErrorDescription(details.error)
             errorTextView.visibility = View.VISIBLE
-            val stackTrace = buildString {
-                details.attemptedEndpoint?.let { appendLine("Текущая попытка: $it") }
-                details.endpointFailures.forEach { failure ->
-                    val reason = when (val error = failure.error) {
-                        is io.heckel.ntfy.service.NotAuthorizedException -> "Отказ в доступе, HTTP ${error.responseCode}"
-                        is io.heckel.ntfy.service.EndpointHttpException -> "Ошибка HTTP ${error.responseCode}"
-                        else -> error.javaClass.simpleName
-                    }
-                    appendLine("${failure.endpoint}: $reason")
-                }
-                append(details.getStackTraceString())
-            }
-            if (stackTrace.isNotEmpty()) {
-                stackTraceTextView.text = stackTrace
-                detailsScrollView.visibility = View.VISIBLE
-            } else {
-                detailsScrollView.visibility = View.GONE
-            }
+            stackTraceTextView.text = connectionErrorReport(baseUrl, details)
+            detailsScrollView.visibility = View.VISIBLE
         } else {
             errorTextView.visibility = View.GONE
             detailsScrollView.visibility = View.GONE
         }
         updateCountdown()
-    }
-
-    private fun getErrorDisplayText(error: Throwable?): String {
-        if (error == null) {
-            return "" // This should not happen
-        }
-        val message = error.message
-        if (!message.isNullOrBlank()) {
-            return message
-        }
-        // If no message, return the simple class name (e.g., "IOException")
-        return error.javaClass.simpleName
     }
 
     private fun updateCountdown() {
@@ -259,14 +226,7 @@ class ConnectionErrorFragment : DialogFragment() {
     private fun copyErrorToClipboard() {
         val baseUrl = selectedBaseUrl ?: return
         val details = connectionDetails[baseUrl] ?: return
-        val text = buildString {
-            appendLine("Server: $baseUrl")
-            appendLine("Error: ${getErrorDisplayText(details.error)}")
-            appendLine()
-            appendLine("Stack trace:")
-            append(details.getStackTraceString().ifEmpty { "No stack trace available" })
-        }
-        copyToClipboard(requireContext(), "connection error", text)
+        copyToClipboard(requireContext(), "Ошибка подключения", connectionErrorReport(baseUrl, details))
     }
 
     companion object {

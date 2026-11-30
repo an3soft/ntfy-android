@@ -369,6 +369,17 @@ class Repository(private val sharedPrefs: SharedPreferences, private val databas
         touchServer(baseUrl)
     }
 
+    /** Доверие назначается только адресам, явно подтверждённым пользователем. */
+    suspend fun addTrustedCertificateForEndpoints(endpoints: List<String>, pem: String) {
+        val normalized = io.heckel.ntfy.util.parseCertificateEndpoints(endpoints.joinToString(";"))
+        database.withTransaction {
+            normalized.forEach { endpoint ->
+                trustedCertificateDao.insert(TrustedCertificate(endpoint, pem))
+                touchServer(endpoint)
+            }
+        }
+    }
+
     suspend fun removeTrustedCertificate(baseUrl: String) {
         trustedCertificateDao.delete(baseUrl)
         touchServer(baseUrl)
