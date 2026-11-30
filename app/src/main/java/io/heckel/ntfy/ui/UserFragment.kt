@@ -18,7 +18,6 @@ import io.heckel.ntfy.R
 import io.heckel.ntfy.db.Repository
 import io.heckel.ntfy.db.User
 import io.heckel.ntfy.util.AfterChangedTextWatcher
-import io.heckel.ntfy.util.validBaseUrl
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -164,11 +163,10 @@ class UserFragment : DialogFragment() {
     private suspend fun createUser(baseUrl: String, authType: String, username: String, password: String, token: String): User {
         // Прежний секрет читается только из хранилища и сохраняется только для того же типа.
         val old = if (userBaseUrl != null) repository.getUser(baseUrl) else null
-        return if (authType == "token") {
-            User(baseUrl, "", "", "token", token.ifEmpty { old?.takeIf { it.authType == "token" }?.token.orEmpty() })
-        } else {
-            User(baseUrl, username, password.ifEmpty { old?.takeIf { it.authType == "basic" }?.password.orEmpty() }, "basic", null)
-        }.also { it.validate() }
+        val result = validateUserForm(baseUrl, authType, username, password, token, old)
+        require(result.addressError == null) { result.addressError.orEmpty() }
+        require(result.credentialsError == null) { result.credentialsError.orEmpty() }
+        return requireNotNull(result.user)
     }
 
     private fun saveClicked() {
@@ -218,33 +216,34 @@ class UserFragment : DialogFragment() {
         passwordLayout.error = null
         tokenLayout.error = null
         validationJob = lifecycleScope.launch {
-            val (valid, conflict, duplicate) = withContext(Dispatchers.IO) {
-                if (!validBaseUrl(baseUrl)) return@withContext Triple(false, false, false)
-                try {
-                    val valid = try {
-                        createUser(baseUrl, authType, username, password, token)
-                        true
-                    } catch (_: IllegalArgumentException) { false }
-                    val canonical = repository.getCanonicalBaseUrl(baseUrl)
+            try {
+                val old = if (userBaseUrl != null) withContext(Dispatchers.IO) { repository.getUser(baseUrl) } else null
+                val result = validateUserForm(baseUrl, authType, username, password, token, old)
+                baseUrlViewLayout.error = result.addressError
+                if (result.credentialsError != null && (if (isToken()) token else password).isNotEmpty()) {
+                    (if (isToken()) tokenLayout else passwordLayout).error = result.credentialsError
+                }
+                val candidate = result.user ?: return@launch
+                val (conflict, duplicate) = withContext(Dispatchers.IO) {
+                    val canonical = repository.getCanonicalBaseUrl(candidate.baseUrl)
                     val endpoints = if (repository.getServerProfiles().any { it.canonicalBaseUrl == canonical }) {
                         repository.getServerEndpoints(canonical)
                     } else listOf(canonical)
                     val conflict = endpoints.any { endpoint ->
                         repository.getCustomHeaders(endpoint).any { it.name.equals("Authorization", ignoreCase = true) }
                     }
-                    val duplicate = userBaseUrl == null && (baseUrlsInUse.contains(baseUrl) || repository.getUser(baseUrl) != null)
-                    Triple(valid, conflict, duplicate)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    Triple(false, false, false)
+                    val duplicate = userBaseUrl == null && (baseUrlsInUse.contains(canonical) || repository.getUser(canonical) != null)
+                    conflict to duplicate
                 }
+                if (conflict) baseUrlViewLayout.error = getString(R.string.user_dialog_base_url_error_authorization_header_exists)
+                if (duplicate) baseUrlViewLayout.error = "Для этого сервера уже сохранены учётные данные"
+                saveMenuItem.isEnabled = !conflict && !duplicate
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                baseUrlViewLayout.error = "Не удалось проверить настройки сервера"
+                saveMenuItem.isEnabled = false
             }
-            if (conflict) baseUrlViewLayout.error = getString(R.string.user_dialog_base_url_error_authorization_header_exists)
-            if (!valid && (if (isToken()) token else password).isNotEmpty()) {
-                (if (isToken()) tokenLayout else passwordLayout).error = getString(R.string.auth_invalid_credentials)
-            }
-            saveMenuItem.isEnabled = validBaseUrl(baseUrl) && valid && !conflict && !duplicate
         }
     }
 
