@@ -7,7 +7,9 @@ fun parseEndpointList(input: String): List<String> {
     val parts = input.split(';').map { it.trim() }
     require(parts.none { it.isEmpty() }) { "Укажите адреса без пустых элементов" }
     val result = parts.mapIndexed { index, part ->
-        val url = requireNotNull(part.toHttpUrlOrNull()) { "Некорректный адрес №${index + 1}" }
+        // Для IP и имени хоста без схемы явно выбираем HTTP; HTTPS сохраняется при вводе.
+        val address = if ("://" in part || part.startsWith("//")) part else "http://$part"
+        val url = requireNotNull(address.toHttpUrlOrNull()) { "Некорректный адрес №${index + 1}" }
         require(url.username.isEmpty() && url.password.isEmpty()) { "Адрес не должен содержать учётные данные" }
         require(url.query == null && url.fragment == null && url.encodedPath == "/") {
             "Укажите адрес сервера без пути, параметров и фрагмента"
