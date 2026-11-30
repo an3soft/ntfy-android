@@ -44,18 +44,18 @@ class DefaultServerFragment : DialogFragment() {
                     arguments?.getString(BUNDLE_CURRENT_URL)?.takeIf { it.isNotEmpty() }?.let { repository.ensureServerProfile(it) }
                     repository.getServerProfiles()
                 }
-                val labels = listOf(getString(R.string.server_default_builtin)) + profiles.map {
-                    it.displayName?.takeIf { name -> name.isNotBlank() }?.let { name -> "$name — ${it.canonicalBaseUrl}" } ?: it.canonicalBaseUrl
-                }
+                val labels = profiles.map(::serverProfileLabel)
                 spinner.adapter = ArrayAdapter(requireContext(), android.R.layout.simple_spinner_dropdown_item, labels)
                 val current = arguments?.getString(BUNDLE_CURRENT_URL)
-                val canonical = current?.takeIf { it.isNotEmpty() }?.let { withContext(Dispatchers.IO) { repository.getCanonicalBaseUrl(it) } }
-                spinner.setSelection(profiles.indexOfFirst { it.canonicalBaseUrl == canonical } + 1)
+                val canonical = withContext(Dispatchers.IO) {
+                    repository.getCanonicalBaseUrl(current?.takeIf { it.isNotEmpty() } ?: getString(R.string.app_base_url))
+                }
+                spinner.setSelection(profiles.indexOfFirst { it.canonicalBaseUrl == canonical }.coerceAtLeast(0))
                 dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).apply {
                     isEnabled = true
                     setOnClickListener {
                         val position = spinner.selectedItemPosition
-                        listener.onDefaultServerUpdated(this@DefaultServerFragment, if (position == 0) "" else profiles[position - 1].canonicalBaseUrl)
+                        listener.onDefaultServerUpdated(this@DefaultServerFragment, profiles[position].canonicalBaseUrl)
                         dismiss()
                     }
                 }

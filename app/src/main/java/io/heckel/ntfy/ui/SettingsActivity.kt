@@ -527,14 +527,7 @@ class SettingsActivity : AppCompatActivity(), PreferenceFragmentCompat.OnPrefere
                 }
                 true
             }
-            defaultBaseUrl?.summaryProvider = Preference.SummaryProvider<Preference> { _ ->
-                val currentUrl = repository.getDefaultBaseUrl()
-                if (currentUrl.isNullOrEmpty()) {
-                    getString(R.string.settings_general_default_base_url_default_summary, appBaseUrl)
-                } else {
-                    currentUrl
-                }
-            }
+            refreshDefaultServerSummary()
 
             // Broadcast enabled
             val broadcastEnabledPrefId = context?.getString(R.string.settings_advanced_broadcast_key) ?: return
@@ -782,16 +775,14 @@ class SettingsActivity : AppCompatActivity(), PreferenceFragmentCompat.OnPrefere
 
         fun refreshDefaultServerSummary() {
             val appBaseUrl = getString(R.string.app_base_url)
-            val defaultBaseUrlPrefId = context?.getString(R.string.settings_general_default_base_url_key) ?: return
-            val defaultBaseUrl: Preference? = findPreference(defaultBaseUrlPrefId)
-            // Re-set the summary provider to trigger a refresh
-            defaultBaseUrl?.summaryProvider = Preference.SummaryProvider<Preference> { _ ->
-                val currentUrl = repository.getDefaultBaseUrl()
-                if (currentUrl.isNullOrEmpty()) {
-                    getString(R.string.settings_general_default_base_url_default_summary, appBaseUrl)
-                } else {
-                    currentUrl
+            val prefId = getString(R.string.settings_general_default_base_url_key)
+            val preference: Preference = findPreference(prefId) ?: return
+            preference.summaryProvider = null
+            lifecycleScope.launch {
+                val profile = withContext(Dispatchers.IO) {
+                    repository.getServerProfile(repository.getDefaultBaseUrl()?.takeIf { it.isNotEmpty() } ?: appBaseUrl)
                 }
+                if (isAdded) preference.summary = serverProfileLabel(profile)
             }
         }
 
@@ -1047,7 +1038,7 @@ class SettingsActivity : AppCompatActivity(), PreferenceFragmentCompat.OnPrefere
                 preferenceScreen.removeAll()
                 profiles.forEach { (profile, addresses) ->
                     preferenceScreen.addPreference(Preference(requireContext()).apply {
-                        title = profile.displayName?.takeIf { it.isNotBlank() } ?: profile.canonicalBaseUrl
+                        title = serverProfileLabel(profile)
                         summary = addresses.joinToString("; ")
                         setOnPreferenceClickListener {
                             ServerProfileFragment.newInstance(profile.canonicalBaseUrl)
