@@ -1,81 +1,53 @@
 package io.heckel.ntfy.msg
 
+import io.heckel.ntfy.db.EventReceipt
 import io.heckel.ntfy.db.Notification
 import io.heckel.ntfy.db.Repository
 import io.heckel.ntfy.db.Subscription
-import io.heckel.ntfy.util.Log
+import kotlinx.coroutines.sync.withLock
 
-/**
- * Polls the server for notifications and updates the repository.
- * Groups notifications by sequenceId and only keeps the latest for each sequence.
- * Deletes sequences where the latest notification is marked as deleted.
- */
+/** Снимок и отправка его событий сериализованы с запуском мгновенной доставки. */
 class Poller(
     private val api: ApiService,
     private val repository: Repository
 ) {
-    /**
-     * Polls for notifications and updates the repository.
-     * Returns the list of new notifications that were added.
-     *
-     * @param subscription The subscription to poll
-     */
-    suspend fun poll(subscription: Subscription): List<Notification> {
-        val notifications = api.poll(subscription)
-        return processNotifications(subscription.id, notifications)
+    suspend fun poll(
+        subscription: Subscription,
+        onEvent: suspend (Subscription, Notification) -> Unit = { _, _ -> }
+    ): List<Notification> = repository.deliveryMutex.withLock {
+        val current = repository.getSubscription(subscription.id) ?: return@withLock emptyList()
+        // Для мгновенной доставки восстановление выполняет сам поток.
+        if (current.instant) return@withLock emptyList()
+        processNotifications(current.id, api.poll(current)) { notification -> onEvent(current, notification) }
     }
 
-    /**
-     * Processes a list of notifications: groups by sequenceId, deletes deleted sequences,
-     * and adds only non-deleted latest notifications.
-     * Returns the list of notifications that were added.
-     */
     internal suspend fun processNotifications(
         subscriptionId: Long,
-        notifications: List<Notification>
+        notifications: List<Notification>,
+        onEvent: suspend (Notification) -> Unit = {}
     ): List<Notification> {
-        // Group by sequenceId and only keep the latest notification for each sequence
-        val latestBySequenceId = notifications
-            .groupBy { it.sequenceId.ifEmpty { it.id } }
-            .mapValues { (_, notifs) -> notifs.maxByOrNull { it.timestamp } }
-            .values
-            .filterNotNull()
-
-        // Handle delete and read events
-        latestBySequenceId
-            .filter { it.event == ApiService.EVENT_MESSAGE_CLEAR || it.event == ApiService.EVENT_MESSAGE_DELETE }
-            .forEach { notification ->
-                val sequenceId = notification.sequenceId.ifEmpty { notification.id }
-                when (notification.event) {
-                    ApiService.EVENT_MESSAGE_DELETE -> {
-                        Log.d(TAG, "Deleting notifications with sequenceId $sequenceId")
-                        repository.markAsDeletedBySequenceId(subscriptionId, sequenceId)
-                    }
-                    ApiService.EVENT_MESSAGE_CLEAR -> {
-                        Log.d(TAG, "Marking notifications as read with sequenceId $sequenceId")
-                        repository.markAsReadBySequenceId(subscriptionId, sequenceId)
-                    }
-                }
-            }
-
-        // Add only regular message notifications
-        val notificationsToAdd = latestBySequenceId
-            .filter { it.event == ApiService.EVENT_MESSAGE }
-        val addedNotifications = mutableListOf<Notification>()
-        notificationsToAdd.forEach { notification ->
-            if (repository.addNotification(notification)) {
-                addedNotifications.add(notification)
-            }
+        if (notifications.isEmpty()) return emptyList()
+        // Последнее событие каждой последовательности определяется порядком ответа сервера.
+        // Не применяем старое состояние, если последнее событие уже поступило через FCM.
+        val latestBySequence = linkedMapOf<String, Notification>()
+        notifications.forEach { notification ->
+            val key = notification.sequenceId.ifEmpty { notification.id }
+            latestBySequence.remove(key)
+            latestBySequence[key] = notification
         }
+        val applied = repository.withNotificationTransaction {
+            val committed = latestBySequence.values.filter { repository.commitNotificationEvent(it) }
+            val latestIds = latestBySequence.values.mapTo(hashSetOf()) { it.id }
+            val superseded = notifications.filterNot { it.id in latestIds }
+            if (superseded.isNotEmpty()) {
+                repository.addEventReceipts(superseded.map { EventReceipt(subscriptionId, it.id) })
+            }
 
-        // Move the poll cursor to the newest event the server returned, including duplicates that
-        // a push already stored, so the next poll does not fetch them again
-        notifications.lastOrNull()?.let { repository.updateLastNotificationId(subscriptionId, it.id) }
-
-        return addedNotifications
-    }
-
-    companion object {
-        private const val TAG = "NtfyPoller"
+            // Курсор указывает на последнее событие ответа, даже если оно уже было получено через FCM.
+            repository.updateLastNotificationId(subscriptionId, notifications.last().id)
+            committed
+        }
+        applied.forEach { notification -> onEvent(notification) }
+        return applied.filter { it.event == ApiService.EVENT_MESSAGE }
     }
 }

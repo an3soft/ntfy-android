@@ -9,16 +9,18 @@ import androidx.work.WorkManager
 import androidx.work.workDataOf
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import com.google.gson.JsonObject
 import io.heckel.ntfy.R
 import io.heckel.ntfy.app.Application
 import io.heckel.ntfy.db.Attachment
 import io.heckel.ntfy.db.Icon
 import io.heckel.ntfy.db.Notification
+import io.heckel.ntfy.db.Subscription
 import io.heckel.ntfy.msg.ApiService
 import io.heckel.ntfy.msg.NotificationDispatcher
 import io.heckel.ntfy.msg.NotificationParser
-import io.heckel.ntfy.msg.NotificationService
 import io.heckel.ntfy.service.SubscriberService
+import io.heckel.ntfy.service.SubscriberServiceManager
 import io.heckel.ntfy.util.Log
 import io.heckel.ntfy.util.deriveNotificationId
 import io.heckel.ntfy.util.nullIfZero
@@ -28,6 +30,7 @@ import io.heckel.ntfy.work.PollWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 
 class FirebaseService : FirebaseMessagingService() {
     private val repository by lazy { (application as Application).repository }
@@ -36,40 +39,34 @@ class FirebaseService : FirebaseMessagingService() {
     private val messenger = FirebaseMessenger()
     private val parser = NotificationParser()
 
-    override fun onMessageReceived(remoteMessage: RemoteMessage) {
-        // Init log (this is done in all entrypoints)
-        Log.init(this)
+    private suspend fun getFirebaseSubscription(topic: String): Subscription? {
+        // FCM привязан к основному серверу приложения, а не к серверу по умолчанию.
+        return repository.getSubscription(getString(R.string.app_base_url), topic)
+    }
 
-        // We only process data messages
-        if (remoteMessage.data.isEmpty()) {
-            Log.d(TAG, "Discarding unexpected message (1): from=${remoteMessage.from}")
+    override fun onMessageReceived(remoteMessage: RemoteMessage) {
+        Log.init(this)
+        val data = remoteMessage.data
+        if (data.isEmpty()) {
+            Log.d(TAG, "Пустое событие FCM пропущено")
             return
         }
 
-        // Dispatch event
-        //
-        // This logic is (partially) duplicated in
-        // - Android: SubscriberService::onNotificationReceived()
-        // - Android: FirebaseService::onMessageReceived()
-        // - Web app: hooks.js:handleNotification()
-        // - Web app: sw.js:handleMessage(), sw.js:handleMessageClear(), ...
-        val data = remoteMessage.data
         when (data["event"]) {
             ApiService.EVENT_MESSAGE -> handleMessage(remoteMessage)
-            ApiService.EVENT_MESSAGE_DELETE -> handleMessageDelete(remoteMessage)
-            ApiService.EVENT_MESSAGE_CLEAR -> handleMessageClear(remoteMessage)
+            ApiService.EVENT_MESSAGE_DELETE -> handleControlEvent(data, ApiService.EVENT_MESSAGE_DELETE)
+            ApiService.EVENT_MESSAGE_CLEAR -> handleControlEvent(data, ApiService.EVENT_MESSAGE_CLEAR)
             ApiService.EVENT_KEEPALIVE -> handleKeepalive(remoteMessage)
             ApiService.EVENT_POLL_REQUEST -> handlePollRequest(remoteMessage)
-            else -> Log.d(TAG, "Discarding unexpected message (2): from=${remoteMessage.from}, data=${data}")
+            else -> Log.d(TAG, "Получен неизвестный тип события FCM")
         }
     }
 
     private fun handleKeepalive(remoteMessage: RemoteMessage) {
-        Log.d(TAG, "Keepalive received, sending auto restart broadcast for foregrounds service")
-        sendBroadcast(Intent(this, SubscriberService.AutoRestartReceiver::class.java)) // Restart it if necessary!
-        val topic = remoteMessage.data["topic"]
-        if (topic != ApiService.CONTROL_TOPIC) {
-            Log.d(TAG, "Keepalive on non-control topic $topic received, subscribing to control topic ${ApiService.CONTROL_TOPIC}")
+        Log.d(TAG, "Получен сигнал FCM; проверяем, нужно ли перезапустить службу подписок")
+        sendBroadcast(Intent(this, SubscriberService.AutoRestartReceiver::class.java))
+        if (remoteMessage.data["topic"] != ApiService.CONTROL_TOPIC) {
+            Log.d(TAG, "Получен сигнал вне служебной темы; подписываемся на ${ApiService.CONTROL_TOPIC}")
             CoroutineScope(job).launch {
                 messenger.subscribe(ApiService.CONTROL_TOPIC)
             }
@@ -77,14 +74,19 @@ class FirebaseService : FirebaseMessagingService() {
     }
 
     private fun handlePollRequest(remoteMessage: RemoteMessage) {
-        val baseUrl = getString(R.string.app_base_url) // Everything from Firebase comes from main service URL!
         val topic = remoteMessage.data["topic"] ?: return
         CoroutineScope(job).launch {
-            // The push arrived, it just didn't carry the message
-            val subscription = repository.getSubscription(baseUrl, topic) ?: return@launch
-            DeviceRegistrar.getInstance(this@FirebaseService).messageReceived(subscription, receivedVia(remoteMessage))
+            repository.deliveryMutex.withLock {
+                val subscription = getFirebaseSubscription(topic) ?: return@withLock
+                // Запрос на опрос учитывается как доставка FCM, даже если сообщение получит поток.
+                DeviceRegistrar.getInstance(this@FirebaseService).messageReceived(subscription, receivedVia(remoteMessage))
+                if (subscription.instant) {
+                    SubscriberServiceManager.refresh(this@FirebaseService)
+                } else {
+                    schedulePoll(subscription.baseUrl, topic)
+                }
+            }
         }
-        schedulePoll(baseUrl, topic)
     }
 
     private fun schedulePoll(baseUrl: String, topic: String) {
@@ -100,154 +102,112 @@ class FirebaseService : FirebaseMessagingService() {
             ))
             .setConstraints(constraints)
             .build()
-        Log.d(TAG, "Scheduling unique poll worker for ${topicShortUrl(baseUrl, topic)} with name $workName")
+        Log.d(TAG, "Запланирован опрос ${topicShortUrl(baseUrl, topic)}: $workName")
 
         workManager.enqueueUniqueWork(workName, ExistingWorkPolicy.REPLACE, workRequest)
     }
 
-    private fun handleMessageDelete(remoteMessage: RemoteMessage) {
-        val data = remoteMessage.data
+    private fun handleControlEvent(data: Map<String, String>, event: String) {
         val id = data["id"] ?: return
         val topic = data["topic"] ?: return
         val sequenceId = data["sequence_id"] ?: return
-        Log.d(TAG, "Received message_delete: from=${remoteMessage.from}, id=$id, topic=$topic, sequenceId=$sequenceId")
-
         CoroutineScope(job).launch {
-            val baseUrl = getString(R.string.app_base_url)
-            val subscription = repository.getSubscription(baseUrl, topic) ?: return@launch
+            repository.deliveryMutex.withLock {
+                val subscription = getFirebaseSubscription(topic) ?: return@withLock
+                if (subscription.instant) {
+                    SubscriberServiceManager.refresh(this@FirebaseService)
+                    return@withLock
+                }
 
-            // Mark all notifications with this sequenceId as deleted
-            repository.markAsDeletedBySequenceId(subscription.id, sequenceId)
-
-            // Do not update lastNotificationId: only polls and stream reads move it
-
-            // Cancel the Android notification (scoped by baseUrl/topic/sequenceId)
-            val notificationId = deriveNotificationId(baseUrl, topic, sequenceId)
-            val notifier = NotificationService(this@FirebaseService)
-            notifier.cancel(notificationId)
-        }
-    }
-
-    private fun handleMessageClear(remoteMessage: RemoteMessage) {
-        val data = remoteMessage.data
-        val id = data["id"] ?: return
-        val topic = data["topic"] ?: return
-        val sequenceId = data["sequence_id"] ?: return
-        Log.d(TAG, "Received message_clear: from=${remoteMessage.from}, id=$id, topic=$topic, sequenceId=$sequenceId")
-
-        CoroutineScope(job).launch {
-            val baseUrl = getString(R.string.app_base_url)
-            val subscription = repository.getSubscription(baseUrl, topic) ?: return@launch
-
-            // Mark all notifications with this sequenceId as read
-            repository.markAsReadBySequenceId(subscription.id, sequenceId)
-
-            // Do not update lastNotificationId: only polls and stream reads move it
-
-            // Cancel the Android notification (scoped by baseUrl/topic/sequenceId)
-            val notificationId = deriveNotificationId(baseUrl, topic, sequenceId)
-            val notifier = NotificationService(this@FirebaseService)
-            notifier.cancel(notificationId)
+                val packet = JsonObject().apply {
+                    addProperty("id", id)
+                    addProperty("time", data["time"]?.toLongOrNull() ?: 0L)
+                    addProperty("topic", subscription.topic)
+                    addProperty("event", event)
+                    addProperty("sequence_id", sequenceId)
+                }
+                val notification = parser.parse(packet.toString(), subscription.id, subscription.baseUrl) ?: return@withLock
+                // Повторное событие не меняет состояние, а FCM не продвигает курсор опроса.
+                if (repository.commitNotificationEvent(notification)) {
+                    dispatcher.dispatch(subscription, notification)
+                }
+            }
         }
     }
 
     private fun handleMessage(remoteMessage: RemoteMessage) {
         val data = remoteMessage.data
-        val id = data["id"]
-        val timestamp = data["time"]?.toLongOrNull()
-        val topic = data["topic"]
-        val title = data["title"]
-        val message = data["message"]
-        val priority = data["priority"]?.toIntOrNull()
-        val tags = data["tags"]
-        val click = data["click"]
-        val iconUrl = data["icon"]
-        val actions = data["actions"] // JSON array as string, sigh ...
-        val contentType = data["content_type"]
-        val encoding = data["encoding"]
-        val attachmentName = data["attachment_name"] ?: "attachment.bin"
-        val attachmentType = data["attachment_type"]
-        val attachmentSize = data["attachment_size"]?.toLongOrNull()?.nullIfZero()
-        val attachmentExpires = data["attachment_expires"]?.toLongOrNull()?.nullIfZero()
-        val attachmentUrl = data["attachment_url"]
-        val sequenceId = data["sequence_id"]
-        val truncated = (data["truncated"] ?: "") == "1"
-        if (id == null || topic == null || message == null || timestamp == null) {
-            Log.d(TAG, "Discarding unexpected message: from=${remoteMessage.from}, fcmprio=${remoteMessage.priority}, fcmprio_orig=${remoteMessage.originalPriority}, data=${data}")
-            return
-        }
-        Log.d(TAG, "Received message: from=${remoteMessage.from}, fcmprio=${remoteMessage.priority}, fcmprio_orig=${remoteMessage.originalPriority}, data=${data}")
+        val topic = data["topic"] ?: return
+        val truncated = data["truncated"] == "1"
 
         CoroutineScope(job).launch {
-            val baseUrl = getString(R.string.app_base_url) // Everything from Firebase comes from main service URL!
-
-            // Check if notification was truncated (Firebase messages are capped at ~4KB). If so, discard
-            // this copy and fetch the full message instead: via the already-open instant-delivery connection,
-            // or, if that's not enabled, by scheduling a one-off poll against the plain HTTP API (which is not
-            // subject to Firebase's size limit). Never keep the truncated copy, since addNotification() would
-            // then permanently block the untruncated version from being stored under the same ID.
-            val subscription = repository.getSubscription(baseUrl, topic) ?: return@launch
-
-            // Counted even if truncated or already there (e.g. via instant delivery), since only the FCM path matters
-            DeviceRegistrar.getInstance(this@FirebaseService).messageReceived(subscription, receivedVia(remoteMessage))
-            if (truncated) {
+            repository.deliveryMutex.withLock {
+                val subscription = getFirebaseSubscription(topic) ?: return@withLock
+                DeviceRegistrar.getInstance(this@FirebaseService).messageReceived(subscription, receivedVia(remoteMessage))
+                // Для мгновенной доставки FCM только будит службу: порядок гарантирует поток.
                 if (subscription.instant) {
-                    Log.d(TAG, "Discarding truncated message that did/will arrive via instant delivery: from=${remoteMessage.from}, fcmprio=${remoteMessage.priority}, fcmprio_orig=${remoteMessage.originalPriority}, data=${data}")
-                } else {
-                    Log.d(TAG, "Discarding truncated message and scheduling poll to fetch full message: from=${remoteMessage.from}, fcmprio=${remoteMessage.priority}, fcmprio_orig=${remoteMessage.originalPriority}, data=${data}")
-                    schedulePoll(baseUrl, topic)
+                    SubscriberServiceManager.refresh(this@FirebaseService)
+                    return@withLock
                 }
-                return@launch
-            }
+                if (truncated) {
+                    // Не сохраняем усечённую копию: её ID помешал бы принять полное сообщение при опросе.
+                    Log.d(TAG, "Получена усечённая копия FCM; запрашиваем полное сообщение")
+                    schedulePoll(subscription.baseUrl, topic)
+                    return@withLock
+                }
 
-            // Add notification
-            val attachment = if (attachmentUrl != null) {
-                Attachment(
-                    name = attachmentName,
-                    type = attachmentType,
-                    size = attachmentSize,
-                    expires = attachmentExpires,
-                    url = attachmentUrl,
+                val id = data["id"]
+                val timestamp = data["time"]?.toLongOrNull()
+                val message = data["message"]
+                if (id == null || timestamp == null || message == null) {
+                    Log.d(TAG, "Получено неполное событие FCM; обработка пропущена")
+                    return@withLock
+                }
+
+                val attachment = data["attachment_url"]?.let { attachmentUrl ->
+                    Attachment(
+                        name = data["attachment_name"] ?: "attachment.bin",
+                        type = data["attachment_type"],
+                        size = data["attachment_size"]?.toLongOrNull()?.nullIfZero(),
+                        expires = data["attachment_expires"]?.toLongOrNull()?.nullIfZero(),
+                        url = attachmentUrl,
+                    )
+                }
+                val icon = data["icon"]?.takeIf { it.isNotEmpty() }?.let { Icon(url = it) }
+                val sequenceId = data["sequence_id"] ?: id
+                val notification = Notification(
+                    id = id,
+                    subscriptionId = subscription.id,
+                    timestamp = timestamp,
+                    sequenceId = sequenceId,
+                    title = data["title"] ?: "",
+                    message = message,
+                    contentType = data["content_type"] ?: "",
+                    encoding = data["encoding"] ?: "",
+                    priority = toPriority(data["priority"]?.toIntOrNull()),
+                    tags = data["tags"] ?: "",
+                    click = data["click"] ?: "",
+                    icon = icon,
+                    actions = parser.parseActions(data["actions"]),
+                    attachment = attachment,
+                    notificationId = deriveNotificationId(subscription.baseUrl, topic, sequenceId),
+                    deleted = false,
+                    event = ApiService.EVENT_MESSAGE
                 )
-            } else null
-            val icon: Icon? = if (iconUrl != null && iconUrl != "") Icon(url = iconUrl) else null
-            val actualSequenceId = sequenceId ?: id
-            val notification = Notification(
-                id = id,
-                subscriptionId = subscription.id,
-                timestamp = timestamp,
-                sequenceId = actualSequenceId,
-                title = title ?: "",
-                message = message,
-                contentType = contentType ?: "",
-                encoding = encoding ?: "",
-                priority = toPriority(priority),
-                tags = tags ?: "",
-                click = click ?: "",
-                icon = icon,
-                actions = parser.parseActions(actions),
-                attachment = attachment,
-                notificationId = deriveNotificationId(baseUrl, topic, actualSequenceId),
-                deleted = false,
-                event = ApiService.EVENT_MESSAGE
-            )
-
-            val added = repository.addNotification(notification)
-            if (added) {
-                Log.d(TAG, "Dispatching notification: from=${remoteMessage.from}, fcmprio=${remoteMessage.priority}, fcmprio_orig=${remoteMessage.originalPriority}, data=${data}")
-                dispatcher.dispatch(subscription, notification)
+                if (repository.addNotification(notification)) {
+                    Log.d(TAG, "Передаём подтверждённое сообщение FCM обработчику")
+                    dispatcher.dispatch(subscription, notification)
+                }
             }
         }
     }
 
-    // Topic messages come "from" /topics/<topic>, messages to the FID from the sender ID
+    // У доставки в тему отправитель начинается с /topics/; при адресной доставке это ID отправителя.
     private fun receivedVia(remoteMessage: RemoteMessage): ReceivedVia {
         return if (remoteMessage.from?.startsWith("/topics/") == true) ReceivedVia.TOPIC else ReceivedVia.DEVICE
     }
 
     override fun onRegistered(installationId: String) {
-        // Called with the Firebase installation ID (FID), since installation IDs are enabled in the manifest:
-        // after FirebaseMessenger.register() and whenever the FID changes
         DeviceRegistrar.getInstance(this).fidReceived(installationId)
     }
 

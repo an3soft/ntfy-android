@@ -783,11 +783,10 @@ class MainActivity : AppCompatActivity(), AddFragment.SubscribeListener, Notific
             repository.getSubscriptions().forEach { subscription ->
                 Log.d(TAG, "Polling subscription: $subscription")
                 try {
-                    val newNotifications = poller.poll(subscription)
-                    newNotificationsCount += newNotifications.size
-                    newNotifications.forEach { notification ->
-                        dispatcher?.dispatch(subscription, notification)
+                    val newNotifications = poller.poll(subscription) { current, notification ->
+                        dispatcher?.dispatch(current, notification)
                     }
+                    newNotificationsCount += newNotifications.size
                 } catch (e: Exception) {
                     val topic = displayName(appBaseUrl, subscription)
                     if (errorMessage == "") errorMessage = "$topic: ${e.message}"

@@ -39,6 +39,7 @@ import io.heckel.ntfy.up.Distributor
 import io.heckel.ntfy.util.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.text.SimpleDateFormat
 import java.util.*
@@ -51,7 +52,7 @@ import java.util.*
  */
 class SettingsActivity : AppCompatActivity(), PreferenceFragmentCompat.OnPreferenceStartFragmentCallback,
     UserFragment.UserDialogListener, CustomHeaderFragment.CustomHeaderDialogListener,
-    DefaultServerFragment.DefaultServerDialogListener {
+    DefaultServerFragment.DefaultServerDialogListener, ServerProfileFragment.Listener {
     private lateinit var settingsFragment: SettingsFragment
     private lateinit var userSettingsFragment: UserSettingsFragment
     private lateinit var customHeaderSettingsFragment: CustomHeaderSettingsFragment
@@ -511,6 +512,15 @@ class SettingsActivity : AppCompatActivity(), PreferenceFragmentCompat.OnPrefere
             val appBaseUrl = getString(R.string.app_base_url)
             val defaultBaseUrlPrefId = context?.getString(R.string.settings_general_default_base_url_key) ?: return
             val defaultBaseUrl: Preference? = findPreference(defaultBaseUrlPrefId)
+            defaultBaseUrl?.setTitle(R.string.server_default_title)
+            val profilesPref = Preference(requireContext()).apply {
+                key = "server_profiles"
+                setTitle(R.string.server_profiles_title)
+                setSummary(R.string.server_profiles_summary)
+                fragment = ServerProfilesSettingsFragment::class.java.name
+                order = (defaultBaseUrl?.order ?: 0) + 1
+            }
+            defaultBaseUrl?.parent?.addPreference(profilesPref)
             defaultBaseUrl?.preferenceDataStore = object : PreferenceDataStore() { } // Dummy store to protect from accidentally overwriting
             defaultBaseUrl?.onPreferenceClickListener = OnPreferenceClickListener {
                 activity?.let { activity ->
@@ -520,14 +530,7 @@ class SettingsActivity : AppCompatActivity(), PreferenceFragmentCompat.OnPrefere
                 }
                 true
             }
-            defaultBaseUrl?.summaryProvider = Preference.SummaryProvider<Preference> { _ ->
-                val currentUrl = repository.getDefaultBaseUrl()
-                if (currentUrl.isNullOrEmpty()) {
-                    getString(R.string.settings_general_default_base_url_default_summary, appBaseUrl)
-                } else {
-                    currentUrl
-                }
-            }
+            refreshDefaultServerSummary()
 
             // Broadcast enabled
             val broadcastEnabledPrefId = context?.getString(R.string.settings_advanced_broadcast_key) ?: return
@@ -655,6 +658,10 @@ class SettingsActivity : AppCompatActivity(), PreferenceFragmentCompat.OnPrefere
                         Log.addScrubTerm(shortUrl(u.baseUrl), Log.TermType.Domain)
                         Log.addScrubTerm(u.username, Log.TermType.Username)
                         Log.addScrubTerm(u.password, Log.TermType.Password)
+                        u.token?.takeIf { it.isNotEmpty() }?.let { Log.addScrubTerm(it, Log.TermType.Password) }
+                    }
+                    repository.getCustomHeaders().forEach { header ->
+                        if (header.value.isNotEmpty()) Log.addScrubTerm(header.value, Log.TermType.Password)
                     }
                 }
                 true
@@ -807,22 +814,31 @@ class SettingsActivity : AppCompatActivity(), PreferenceFragmentCompat.OnPrefere
 
         fun refreshDefaultServerSummary() {
             val appBaseUrl = getString(R.string.app_base_url)
-            val defaultBaseUrlPrefId = context?.getString(R.string.settings_general_default_base_url_key) ?: return
-            val defaultBaseUrl: Preference? = findPreference(defaultBaseUrlPrefId)
-            // Re-set the summary provider to trigger a refresh
-            defaultBaseUrl?.summaryProvider = Preference.SummaryProvider<Preference> { _ ->
-                val currentUrl = repository.getDefaultBaseUrl()
-                if (currentUrl.isNullOrEmpty()) {
-                    getString(R.string.settings_general_default_base_url_default_summary, appBaseUrl)
-                } else {
-                    currentUrl
+            val prefId = getString(R.string.settings_general_default_base_url_key)
+            val preference: Preference = findPreference(prefId) ?: return
+            preference.summaryProvider = null
+            lifecycleScope.launch {
+                val profile = withContext(Dispatchers.IO) {
+                    repository.getServerProfile(repository.getDefaultBaseUrl()?.takeIf { it.isNotEmpty() } ?: appBaseUrl)
                 }
+                if (isAdded) preference.summary = serverProfileLabel(profile)
+            }
+        }
+
+        private suspend fun registerExportSecrets() {
+            repository.getUsers().forEach { user ->
+                if (user.password.isNotEmpty()) Log.addScrubTerm(user.password, Log.TermType.Password)
+                user.token?.takeIf { it.isNotEmpty() }?.let { Log.addScrubTerm(it, Log.TermType.Password) }
+            }
+            repository.getCustomHeaders().forEach { header ->
+                if (header.value.isNotEmpty()) Log.addScrubTerm(header.value, Log.TermType.Password)
             }
         }
 
         private fun copyLogsToClipboard(scrub: Boolean) {
             lifecycleScope.launch(Dispatchers.IO) {
                 val context = context ?: return@launch
+                if (scrub) registerExportSecrets()
                 val log = Log.getFormatted(context, scrub = scrub)
                 activity?.let { act ->
                     act.runOnUiThread {
@@ -845,6 +861,7 @@ class SettingsActivity : AppCompatActivity(), PreferenceFragmentCompat.OnPrefere
             lifecycleScope.launch(Dispatchers.IO) {
                 Log.d(TAG, "Uploading log to $EXPORT_LOGS_UPLOAD_URL ...")
                 val context = context ?: return@launch
+                if (scrub) registerExportSecrets()
                 val log = Log.getFormatted(context, scrub = scrub)
                 if (log.length > EXPORT_LOGS_UPLOAD_NOTIFY_SIZE_THRESHOLD) {
                     activity?.let { act ->
@@ -1001,7 +1018,7 @@ class SettingsActivity : AppCompatActivity(), PreferenceFragmentCompat.OnPrefere
 
                 users.forEach { user ->
                     val preference = Preference(preferenceScreen.context)
-                    preference.title = user.user.username
+                    preference.title = if (user.user.authType == "token") getString(R.string.auth_token_account) else user.user.username
                     preference.summary = if (user.topics.isEmpty()) {
                         getString(R.string.settings_general_users_prefs_user_not_used)
                     } else if (user.topics.size == 1) {
@@ -1038,6 +1055,46 @@ class SettingsActivity : AppCompatActivity(), PreferenceFragmentCompat.OnPrefere
                 true
             }
             userAddCategory.addPreference(userAddPref)
+        }
+    }
+
+    class ServerProfilesSettingsFragment : PreferenceFragmentCompat() {
+        private lateinit var repository: Repository
+
+        override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
+            repository = Repository.getInstance(requireContext())
+            preferenceScreen = preferenceManager.createPreferenceScreen(requireContext())
+            reload()
+        }
+
+        fun reload() {
+            lifecycleScope.launch {
+                val profiles = withContext(Dispatchers.IO) {
+                    repository.ensureServerProfile(getString(R.string.app_base_url))
+                    repository.getDefaultBaseUrl()?.let { repository.ensureServerProfile(it) }
+                    repository.getServerProfiles().map { it to repository.getServerEndpoints(it.canonicalBaseUrl) }
+                }
+                preferenceScreen.removeAll()
+                profiles.forEach { (profile, addresses) ->
+                    preferenceScreen.addPreference(Preference(requireContext()).apply {
+                        title = serverProfileLabel(profile)
+                        summary = addresses.joinToString("; ")
+                        setOnPreferenceClickListener {
+                            ServerProfileFragment.newInstance(profile.canonicalBaseUrl)
+                                .show(parentFragmentManager, ServerProfileFragment.TAG)
+                            true
+                        }
+                    })
+                }
+                preferenceScreen.addPreference(Preference(requireContext()).apply {
+                    setTitle(R.string.server_profile_add)
+                    setSummary(R.string.server_profile_add_help)
+                    setOnPreferenceClickListener {
+                        ServerProfileFragment.newInstance(null).show(parentFragmentManager, ServerProfileFragment.TAG)
+                        true
+                    }
+                })
+            }
         }
     }
 
@@ -1114,26 +1171,25 @@ class SettingsActivity : AppCompatActivity(), PreferenceFragmentCompat.OnPrefere
         }
     }
 
-    override fun onAddUser(dialog: DialogFragment, user: User) {
-        lifecycleScope.launch(Dispatchers.IO) {
-            repository.addUser(user) // New users are not used, so no service refresh required
-            runOnUiThread {
-                if (this@SettingsActivity::userSettingsFragment.isInitialized) {
-                    userSettingsFragment.reload()
-                }
-            }
+    override suspend fun onAddUser(dialog: DialogFragment, user: User) {
+        repository.addUser(user)
+        registerSecretScrubTerms(user)
+        serviceManager.refresh()
+        withContext(Dispatchers.Main) {
+            if (isDestroyed) return@withContext
+            supportFragmentManager.fragments.filterIsInstance<UserSettingsFragment>()
+                .filter { it.isAdded }.forEach { it.reload() }
         }
     }
 
-    override fun onUpdateUser(dialog: DialogFragment, user: User) {
-        lifecycleScope.launch(Dispatchers.IO) {
-            repository.updateUser(user)
-            serviceManager.refresh()
-            runOnUiThread {
-                if (this@SettingsActivity::userSettingsFragment.isInitialized) {
-                    userSettingsFragment.reload()
-                }
-            }
+    override suspend fun onUpdateUser(dialog: DialogFragment, user: User) {
+        repository.updateUser(user)
+        registerSecretScrubTerms(user)
+        serviceManager.refresh()
+        withContext(Dispatchers.Main) {
+            if (isDestroyed) return@withContext
+            supportFragmentManager.fragments.filterIsInstance<UserSettingsFragment>()
+                .filter { it.isAdded }.forEach { it.reload() }
         }
     }
 
@@ -1149,47 +1205,52 @@ class SettingsActivity : AppCompatActivity(), PreferenceFragmentCompat.OnPrefere
         }
     }
 
-    override fun onAddCustomHeader(dialog: DialogFragment, header: io.heckel.ntfy.db.CustomHeader) {
-        lifecycleScope.launch(Dispatchers.IO) {
-            repository.addCustomHeader(header)
-            serviceManager.refresh() // Refresh to apply new headers
-            runOnUiThread {
-                if (this@SettingsActivity::customHeaderSettingsFragment.isInitialized) {
-                    customHeaderSettingsFragment.reload()
-                }
-            }
-        }
+    override suspend fun onAddCustomHeader(dialog: DialogFragment, header: CustomHeader) {
+        repository.addCustomHeader(header)
+        if (header.value.isNotEmpty()) Log.addScrubTerm(header.value, Log.TermType.Password)
+        serviceManager.refresh()
+        reloadCustomHeaders()
     }
 
-    override fun onUpdateCustomHeader(dialog: DialogFragment, oldHeader: io.heckel.ntfy.db.CustomHeader, newHeader: io.heckel.ntfy.db.CustomHeader) {
-        lifecycleScope.launch(Dispatchers.IO) {
-            repository.updateCustomHeader(oldHeader, newHeader)
-            serviceManager.refresh() // Refresh to apply header changes
-            runOnUiThread {
-                if (this@SettingsActivity::customHeaderSettingsFragment.isInitialized) {
-                    customHeaderSettingsFragment.reload()
-                }
-            }
-        }
+    override suspend fun onUpdateCustomHeader(dialog: DialogFragment, oldHeader: CustomHeader, newHeader: CustomHeader) {
+        repository.updateCustomHeader(oldHeader, newHeader)
+        if (newHeader.value.isNotEmpty()) Log.addScrubTerm(newHeader.value, Log.TermType.Password)
+        serviceManager.refresh()
+        reloadCustomHeaders()
     }
 
-    override fun onDeleteCustomHeader(dialog: DialogFragment, header: io.heckel.ntfy.db.CustomHeader) {
-        lifecycleScope.launch(Dispatchers.IO) {
-            repository.deleteCustomHeader(header)
-            serviceManager.refresh()
-            runOnUiThread {
-                if (this@SettingsActivity::customHeaderSettingsFragment.isInitialized) {
-                    customHeaderSettingsFragment.reload()
-                }
-            }
+    override suspend fun onDeleteCustomHeader(dialog: DialogFragment, header: CustomHeader) {
+        repository.deleteCustomHeader(header)
+        serviceManager.refresh()
+        reloadCustomHeaders()
+    }
+
+    private suspend fun reloadCustomHeaders() {
+        withContext(Dispatchers.Main) {
+            if (isDestroyed) return@withContext
+            supportFragmentManager.fragments.filterIsInstance<CustomHeaderSettingsFragment>()
+                .filter { it.isAdded }.forEach { it.reload() }
         }
     }
 
     override fun onDefaultServerUpdated(dialog: DialogFragment, url: String) {
-        repository.setDefaultBaseUrl(url)
-        if (this::settingsFragment.isInitialized) {
-            settingsFragment.refreshDefaultServerSummary()
+        lifecycleScope.launch {
+            val canonical = if (url.isEmpty()) "" else withContext(Dispatchers.IO) {
+                repository.ensureServerProfile(url).canonicalBaseUrl
+            }
+            repository.setDefaultBaseUrl(canonical)
+            supportFragmentManager.fragments.filterIsInstance<SettingsFragment>().forEach { it.refreshDefaultServerSummary() }
         }
+    }
+
+    private fun registerSecretScrubTerms(user: User) {
+        if (user.password.isNotEmpty()) Log.addScrubTerm(user.password, Log.TermType.Password)
+        user.token?.takeIf { it.isNotEmpty() }?.let { Log.addScrubTerm(it, Log.TermType.Password) }
+    }
+
+    override fun onServerProfileSaved() {
+        supportFragmentManager.fragments.filterIsInstance<ServerProfilesSettingsFragment>().forEach { it.reload() }
+        supportFragmentManager.fragments.filterIsInstance<SettingsFragment>().forEach { it.refreshDefaultServerSummary() }
     }
 
     private fun setAutoDownload() {

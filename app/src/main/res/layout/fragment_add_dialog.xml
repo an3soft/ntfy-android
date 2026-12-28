@@ -246,7 +246,7 @@
                 android:orientation="horizontal">
 
                 <TextView
-                    android:text="@string/add_dialog_login_description"
+                    android:text="@string/auth_login_description"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:id="@+id/add_dialog_login_description"
@@ -268,11 +268,31 @@
                     android:layout_marginTop="16dp"
                     android:visibility="gone"/>
 
+                <RadioGroup
+                    android:id="@+id/add_dialog_login_auth_type"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:checkedButton="@id/add_dialog_login_auth_basic"
+                    app:layout_constraintTop_toBottomOf="@id/add_dialog_login_description"
+                    app:layout_constraintStart_toStartOf="parent"
+                    app:layout_constraintEnd_toEndOf="parent">
+                    <RadioButton
+                        android:id="@+id/add_dialog_login_auth_basic"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/auth_type_basic" />
+                    <RadioButton
+                        android:id="@+id/add_dialog_login_auth_token"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/auth_type_token" />
+                </RadioGroup>
+
                 <com.google.android.material.textfield.TextInputLayout
                     android:id="@+id/add_dialog_login_username_layout"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    app:layout_constraintTop_toBottomOf="@+id/add_dialog_login_description"
+                    app:layout_constraintTop_toBottomOf="@id/add_dialog_login_auth_type"
                     app:layout_constraintStart_toStartOf="parent"
                     app:layout_constraintEnd_toEndOf="parent"
                     android:layout_marginTop="10dp">
@@ -296,17 +316,45 @@
                     app:layout_constraintTop_toBottomOf="@id/add_dialog_login_username_layout"
                     app:layout_constraintStart_toStartOf="parent"
                     app:layout_constraintEnd_toEndOf="parent"
-                    android:layout_marginTop="10dp">
+                    android:layout_marginTop="10dp"
+                    android:saveEnabled="false"
+                    app:endIconMode="password_toggle">
 
                     <com.google.android.material.textfield.TextInputEditText
                         android:id="@+id/add_dialog_login_password"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:hint="@string/add_dialog_login_password_hint"
-                        android:importantForAutofill="no"
+                        android:importantForAutofill="noExcludeDescendants"
                         android:maxLines="1"
-                        android:inputType="textPassword"/>
+                        android:saveEnabled="false"
+                        android:imeOptions="flagNoPersonalizedLearning"
+                        android:inputType="textPassword|textNoSuggestions"/>
 
+                </com.google.android.material.textfield.TextInputLayout>
+
+                <com.google.android.material.textfield.TextInputLayout
+                    android:id="@+id/add_dialog_login_token_layout"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:visibility="gone"
+                    android:saveEnabled="false"
+                    android:hint="@string/auth_token"
+                    app:endIconMode="password_toggle"
+                    app:helperText="@string/auth_token_help"
+                    app:layout_constraintTop_toBottomOf="@id/add_dialog_login_password_layout"
+                    app:layout_constraintStart_toStartOf="parent"
+                    app:layout_constraintEnd_toEndOf="parent">
+                    <com.google.android.material.textfield.TextInputEditText
+                        android:id="@+id/add_dialog_login_token"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:importantForAutofill="noExcludeDescendants"
+                        android:saveEnabled="false"
+                        android:imeOptions="flagNoPersonalizedLearning"
+                        android:maxLines="1"
+                        android:inputType="textPassword|textNoSuggestions" />
                 </com.google.android.material.textfield.TextInputLayout>
 
                 <ImageView
@@ -326,7 +374,7 @@
                     android:text="Login failed. User not authorized."
                     android:paddingStart="4dp"
                     app:layout_constraintEnd_toEndOf="parent"
-                    app:layout_constraintTop_toBottomOf="@id/add_dialog_login_password_layout"
+                    app:layout_constraintTop_toBottomOf="@id/add_dialog_login_token_layout"
                     android:paddingEnd="4dp"
                     android:visibility="gone"
                     android:textAppearance="@style/DangerText"

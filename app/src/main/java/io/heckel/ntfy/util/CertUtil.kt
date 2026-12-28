@@ -24,56 +24,30 @@ import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.X509TrustManager
 
-/**
- * TLS config:
- * - For each baseUrl, either use the pinned certificate (if one exists) OR system trust
- * - Pinned cert = ONLY that exact certificate is trusted (strict pinning)
- * - Hostname verification is bypassed for pinned certificates (the fingerprint match is the trust anchor)
- * - Optional mTLS via per-baseUrl PKCS#12 client cert
- */
+/** TLS настраивается для фактического адреса; ошибки обязательных сертификатов запрещают запрос. */
 class CertUtil private constructor(context: Context) {
     private val appContext: Context = context.applicationContext
     private val repository: Repository by lazy { Repository.getInstance(appContext) }
 
-    /**
-     * Configure OkHttp client with TLS config, using the pinned certificate if available as well as
-     * a client certificate if available. If neither are available, system trust is used.
-     */
+    /** Повреждённые pin и PKCS#12 не заменяются системным доверием или отсутствием mTLS. */
     suspend fun withTLSConfig(builder: OkHttpClient.Builder, baseUrl: String): OkHttpClient.Builder {
-        try {
-            val pinnedCert = repository.getTrustedCertificate(baseUrl)
-            val clientCert = repository.getClientCertificate(baseUrl)
-            val clientCertKeyManagers = clientCert?.let { clientCertKeyManagers(it) }
-
-            // Determine which trust manager to use:
-            // - If there is a pinned cert (manually added cert exception), use it
-            // - Otherwise, use system trust
-            val trustManager: X509TrustManager = if (pinnedCert != null) {
-                try {
-                    pinnedCertTrustManager(parsePemCertificate(pinnedCert.pem))
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to parse pinned certificate for $baseUrl, falling back to system trust", e)
-                    systemTrustManager()
-                }
-            } else {
-                systemTrustManager()
+        val pinnedCert = repository.getTrustedCertificate(baseUrl)?.let {
+            try {
+                parsePemCertificate(it.pem).also { certificate -> certificate.checkValidity() }
+            } catch (_: Exception) {
+                throw SSLException("Не удалось прочитать действующий доверенный сертификат")
             }
-
-            // We selected the pinned certificate by hostname, so we can bypass hostname verification.
-            // We do, however, still verify the certificate validity and ensure that the fingerprint matches.
-            if (pinnedCert != null) {
-                builder.hostnameVerifier(trustAllHostnameVerifier())
-            }
-
-            // Only override SSL config if we have a pinned cert or client cert
-            if (pinnedCert != null || clientCertKeyManagers != null) {
-                val sslContext = SSLContext.getInstance("TLS").apply {
-                    init(clientCertKeyManagers, arrayOf<TrustManager>(trustManager), SecureRandom())
-                }
-                builder.sslSocketFactory(sslContext.socketFactory, trustManager)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to configure SSL for $baseUrl", e)
+        }
+        val clientCertKeyManagers = repository.getClientCertificate(baseUrl)?.let { clientCertKeyManagers(it) }
+        if (pinnedCert == null && clientCertKeyManagers == null) return builder
+        val trustManager = if (pinnedCert != null) pinnedCertTrustManager(pinnedCert) else systemTrustManager()
+        val sslContext = SSLContext.getInstance("TLS").apply {
+            init(clientCertKeyManagers, arrayOf<TrustManager>(trustManager), SecureRandom())
+        }
+        builder.sslSocketFactory(sslContext.socketFactory, trustManager)
+        if (pinnedCert != null) {
+            // Исключение имени разрешено только для проверенного точного pin, выбранного по адресу.
+            builder.hostnameVerifier(pinnedHostnameVerifier(pinnedCert))
         }
         return builder
     }
@@ -113,23 +87,28 @@ class CertUtil private constructor(context: Context) {
         return capturedCert
     }
 
-    /**
-     * Create a key managers list using a specific client certificate (PKCS#12).
-     * This is used for mTLS client auth.
-     */
-    private fun clientCertKeyManagers(clientCert: ClientCertificate): Array<KeyManager>? {
-        return try {
+    /** Загружает обязательный закрытый ключ mTLS; ошибка прекращает настройку клиента. */
+    private fun clientCertKeyManagers(clientCert: ClientCertificate): Array<KeyManager> {
+        try {
             val p12Data = Base64.decode(clientCert.p12Base64, Base64.DEFAULT)
             val keyStore = KeyStore.getInstance("PKCS12").apply {
                 ByteArrayInputStream(p12Data).use { load(it, clientCert.password.toCharArray()) }
             }
-            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
-                init(keyStore, clientCert.password.toCharArray())
+            val aliases = keyStore.aliases().toList().filter { keyStore.isKeyEntry(it) }
+            require(aliases.isNotEmpty()) { "В PKCS#12 отсутствует закрытый ключ" }
+            aliases.forEach { alias ->
+                require(keyStore.getKey(alias, clientCert.password.toCharArray()) is java.security.PrivateKey) {
+                    "В PKCS#12 отсутствует закрытый ключ сертификата"
+                }
+                val chain = requireNotNull(keyStore.getCertificateChain(alias)) { "В PKCS#12 отсутствует цепочка сертификатов" }
+                require(chain.isNotEmpty()) { "В PKCS#12 отсутствует цепочка сертификатов" }
+                chain.forEach { (it as X509Certificate).checkValidity() }
             }
-            kmf.keyManagers
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to load PKCS#12 client certificate for ${clientCert.baseUrl}", e)
-            null
+            return KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+                init(keyStore, clientCert.password.toCharArray())
+            }.keyManagers.also { require(it.isNotEmpty()) { "Не найден менеджер ключей mTLS" } }
+        } catch (_: Exception) {
+            throw SSLException("Не удалось загрузить клиентский сертификат PKCS#12 или его закрытый ключ")
         }
     }
 
@@ -153,7 +132,7 @@ class CertUtil private constructor(context: Context) {
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
             override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
                 if (!chain.isNullOrEmpty()) onCertificate(chain[0])
-                throw SSLException("Certificate captured for inspection")
+                throw SSLException("Сертификат получен для просмотра")
             }
             override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
         }
@@ -170,18 +149,18 @@ class CertUtil private constructor(context: Context) {
             override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf(pinnedCert)
 
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-                throw CertificateException("Client authentication not supported with pinned certificate")
+                throw CertificateException("Проверка клиентского сертификата этим менеджером доверия не поддерживается")
             }
 
             override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
                 if (chain.isNullOrEmpty()) {
-                    throw CertificateException("Empty certificate chain")
+                    throw CertificateException("Пустая цепочка сертификатов")
                 }
                 val serverCert = chain[0]
                 val serverFingerprint = calculateFingerprint(serverCert)
                 if (serverFingerprint != pinnedFingerprint) {
                     throw CertificateException(
-                        "Certificate fingerprint mismatch. Expected: $pinnedFingerprint, Got: $serverFingerprint"
+                        "Отпечаток сертификата не совпадает с доверенным"
                     )
                 }
                 serverCert.checkValidity()
@@ -189,13 +168,17 @@ class CertUtil private constructor(context: Context) {
         }
     }
 
-    /**
-     * Hostname verifier that accepts any hostname. Used for pinned certificates where the
-     * fingerprint match is the trust anchor.
-     */
-    @SuppressLint("BadHostnameVerifier")
-    private fun trustAllHostnameVerifier(): HostnameVerifier {
-        return HostnameVerifier { _, _ -> true }
+    /** Ручное исключение имени ограничено тем же сертификатом, который проверяет trust manager. */
+    private fun pinnedHostnameVerifier(pinnedCert: X509Certificate): HostnameVerifier {
+        val fingerprint = calculateFingerprint(pinnedCert)
+        return HostnameVerifier { _, session ->
+            try {
+                val peer = session.peerCertificates.firstOrNull() as? X509Certificate
+                peer != null && calculateFingerprint(peer) == fingerprint && run { peer.checkValidity(); true }
+            } catch (_: Exception) {
+                false
+            }
+        }
     }
 
     companion object {

@@ -63,16 +63,20 @@ class DownloadIconWorker(private val context: Context, params: WorkerParameters)
 
     private suspend fun downloadIcon(iconFile: File) {
         val iconUrl = icon.url!! // Validated in doWork()
-        Log.d(TAG, "Downloading icon from $iconUrl")
+        Log.d(TAG, "Загрузка иконки")
         try {
-            val user = repository.getUser(extractBaseUrl(iconUrl))
-            val customHeaders = repository.getCustomHeaders(extractBaseUrl(iconUrl))
+            val origin = extractBaseUrl(iconUrl)
+            val canonical = repository.getCanonicalBaseUrl(origin)
+            val profile = repository.getServerProfiles().firstOrNull { it.canonicalBaseUrl == canonical }
+            val configured = if (profile == null) emptyList() else repository.getServerEndpoints(canonical)
+            val isConfiguredOrigin = configured.any { it == origin }
+            val user = if (isConfiguredOrigin) repository.getUser(canonical) else null
+            val customHeaders = if (isConfiguredOrigin) repository.getCustomHeaders(origin) else emptyList()
             val request = HttpUtil.requestBuilder(iconUrl, user, customHeaders).build()
-            val client = HttpUtil.defaultClient(context, extractBaseUrl(iconUrl))
+            val client = HttpUtil.defaultClient(context, origin)
             client.newCall(request).execute().use { response ->
-                Log.d(TAG, "Headers received: $response, Content-Length: ${response.headers["Content-Length"]}")
                 if (!response.isSuccessful) {
-                    throw Exception("Unexpected response: ${response.code}")
+                    throw Exception("Сервер вернул ошибку загрузки иконки")
                 } else if (shouldAbortDownload(response)) {
                     Log.d(TAG, "Aborting download: Content-Length is larger than auto-download setting")
                     return
@@ -90,8 +94,8 @@ class DownloadIconWorker(private val context: Context, params: WorkerParameters)
                     val buffer = ByteArray(BUFFER_SIZE)
                     var bytes = fileIn.read(buffer)
                     while (bytes >= 0) {
-                        if (bytesCopied > downloadLimit) {
-                            throw Exception("Icon is longer than max download size.")
+                        if (bytesCopied + bytes > downloadLimit) {
+                            throw Exception("Размер иконки превышает ограничение")
                         }
                         fileOut.write(buffer, 0, bytes)
                         bytesCopied += bytes
@@ -107,7 +111,7 @@ class DownloadIconWorker(private val context: Context, params: WorkerParameters)
     }
 
     private fun failed(e: Exception) {
-        Log.w(TAG, "Icon download failed", e)
+        Log.w(TAG, "Не удалось загрузить иконку")
         maybeDeleteFile()
     }
 

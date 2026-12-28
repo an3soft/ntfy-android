@@ -56,6 +56,36 @@ class PollerTest {
     }
 
     @Test
+    fun pollDoesNotReplaceLatestPushWithOlderEventInSameSequence() = runBlocking {
+        val subscription = newSubscription(id = 1, lastNotificationId = "x")
+        repository.addSubscription(subscription)
+        val older = newNotification(id = "a", subscriptionId = 1, timestamp = 1002).copy(sequenceId = "s")
+        val latest = newNotification(id = "b", subscriptionId = 1, timestamp = 1001).copy(sequenceId = "s")
+        repository.addNotification(latest)
+
+        val added = poller.processNotifications(subscription.id, listOf(older, latest))
+
+        assertEquals(emptyList<String>(), added.map { it.id })
+        assertEquals(listOf("b"), repository.getNotifications().filterNot { it.deleted }.map { it.id })
+        assertEquals(setOf("a", "b"), repository.getEventReceipts().map { it.eventId }.toSet())
+        assertEquals("b", repository.getSubscription(1)?.lastNotificationId)
+    }
+
+    @Test
+    fun pollKeepsDistinctMessagesWithoutSequenceIds() = runBlocking {
+        val subscription = newSubscription(id = 1, lastNotificationId = "x")
+        repository.addSubscription(subscription)
+        val first = newNotification(id = "a", subscriptionId = 1).copy(sequenceId = "")
+        val second = newNotification(id = "b", subscriptionId = 1).copy(sequenceId = "")
+
+        val added = poller.processNotifications(subscription.id, listOf(first, second))
+
+        assertEquals(listOf("a", "b"), added.map { it.id })
+        assertEquals(setOf("a", "b"), repository.getNotifications().filterNot { it.deleted }.map { it.id }.toSet())
+        assertEquals("b", repository.getSubscription(1)?.lastNotificationId)
+    }
+
+    @Test
     fun pollMovesCursorOnDeleteEvents() = runBlocking {
         val subscription = newSubscription(id = 1, lastNotificationId = "x")
         repository.addSubscription(subscription)

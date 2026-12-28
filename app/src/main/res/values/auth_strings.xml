@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Пока переводы не добавлены, для остальных языков используются новые строки на русском. -->
+<resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
+    <string name="auth_type_basic">Имя и пароль</string>
+    <string name="auth_type_token">Токен</string>
+    <string name="auth_token_account">Авторизация по токену</string>
+    <string name="auth_password">Пароль</string>
+    <string name="auth_password_keep">Пароль: оставьте пустым, чтобы не менять</string>
+    <string name="auth_token">Токен</string>
+    <string name="auth_token_keep">Токен: оставьте пустым, чтобы не менять</string>
+    <string name="auth_token_help">Введите токен без префикса Bearer, пробелов и переносов строк.</string>
+    <string name="auth_user_description">Выберите способ авторизации на сервере. При смене способа введите новый секрет. Сохранённый пароль или токен не отображается.</string>
+    <string name="auth_login_description">Для чтения этой темы нужна авторизация. Выберите имя и пароль или токен. Успешная проверка чтения не подтверждает право публикации.</string>
+    <string name="auth_invalid_credentials">Проверьте учётные данные. Для имени и пароля заполните оба поля; токен укажите без Bearer, пробелов и управляющих символов.</string>
+    <string name="auth_read_not_authorized">Нет права чтения этой темы. Проверьте учётные данные и разрешения на сервере.</string>
+    <string name="auth_connection_failed">Не удалось проверить доступ к теме. Проверьте подключение и настройки сервера.</string>
+</resources>

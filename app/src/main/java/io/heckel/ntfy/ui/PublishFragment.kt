@@ -581,11 +581,7 @@ class PublishFragment : DialogFragment() {
                     
                     val errorMessage = when (e) {
                         is ApiService.UnauthorizedException -> {
-                            if (e.user != null) {
-                                getString(R.string.detail_test_message_error_unauthorized_user, e.user.username)
-                            } else {
-                                getString(R.string.detail_test_message_error_unauthorized_anon)
-                            }
+                            getString(R.string.detail_test_message_error_unauthorized_anon)
                         }
                         is ApiService.EntityTooLargeException -> {
                             getString(R.string.detail_test_message_error_too_large)

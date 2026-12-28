@@ -57,18 +57,28 @@ class DownloadAttachmentWorker(private val context: Context, params: WorkerParam
         return Result.success()
     }
 
-    private suspend fun downloadAttachment(userAction: Boolean) {
-        Log.d(TAG, "Downloading attachment from ${attachment.url}")
+    private suspend fun downloadAttachment(userAction: Boolean, downloadUrl: String? = null, candidates: List<String>? = null, attempt: Int = 0) {
+        val originalUrl = attachment.url
+        val origin = extractBaseUrl(originalUrl)
+        val canonical = repository.getCanonicalBaseUrl(origin)
+        val profile = repository.getServerProfiles().firstOrNull { it.canonicalBaseUrl == canonical }
+        val configured = if (profile == null) emptyList() else repository.getServerEndpoints(canonical)
+        val active = repository.getActiveEndpoint(canonical)?.takeIf { it in configured }
+        val urls = candidates ?: ResourceResolver.endpoints(originalUrl, configured, active)
+        val targetUrl = downloadUrl ?: urls.first()
+        Log.d(TAG, "Загрузка вложения с настроенного адреса")
 
         try {
-            val user = repository.getUser(extractBaseUrl(attachment.url))
-            val customHeaders = repository.getCustomHeaders(extractBaseUrl(attachment.url))
-            val request = HttpUtil.requestBuilder(attachment.url, user, customHeaders).build()
-            val client = HttpUtil.longCallClient(context, extractBaseUrl(attachment.url))
+            val targetOrigin = extractBaseUrl(targetUrl)
+            val isConfiguredOrigin = configured.any { it == targetOrigin }
+            val user = if (isConfiguredOrigin) repository.getUser(canonical) else null
+            val customHeaders = if (isConfiguredOrigin) repository.getCustomHeaders(targetOrigin) else emptyList()
+            val request = HttpUtil.requestBuilder(targetUrl, user, customHeaders).build()
+            val client = HttpUtil.longCallClient(context, targetOrigin)
             client.newCall(request).execute().use { response ->
-                Log.d(TAG, "Download: headers received: $response")
                 if (!response.isSuccessful) {
-                    throw Exception("Unexpected response: ${response.code}")
+                    if (response.code == 429) throw NonRetryableDownloadException("Сервер временно отклонил загрузку")
+                    throw Exception("Сервер вернул ошибку загрузки")
                 }
                 save(updateAttachmentFromResponse(response))
                 if (!userAction && shouldAbortDownload()) {
@@ -102,8 +112,8 @@ class DownloadAttachmentWorker(private val context: Context, params: WorkerParam
                             save(attachment.copy(progress = progress))
                             lastProgress = System.currentTimeMillis()
                         }
-                        if (downloadLimit != null && bytesCopied > downloadLimit) {
-                            throw Exception("Attachment is longer than max download size.")
+                        if (downloadLimit != null && bytesCopied + bytes > downloadLimit) {
+                            throw NonRetryableDownloadException("Размер вложения превышает ограничение")
                         }
                         fileOut.write(buffer, 0, bytes)
                         bytesCopied += bytes
@@ -117,10 +127,23 @@ class DownloadAttachmentWorker(private val context: Context, params: WorkerParam
                     progress = ATTACHMENT_PROGRESS_DONE
                 ))
             }
+        } catch (e: CancellationException) {
+            maybeDeleteFile()
+            throw e
+        } catch (e: NonRetryableDownloadException) {
+            maybeDeleteFile()
+            failed(e)
+            return
         } catch (e: Exception) {
+            maybeDeleteFile()
+            val next = urls.drop(attempt + 1).firstOrNull()
+            if (next != null && !isStopped) {
+                downloadAttachment(userAction, next, urls, attempt + 1)
+                return
+            }
             failed(e)
 
-            // Toast in a Worker: https://stackoverflow.com/a/56428145/1440785
+            // Toast в Worker: https://stackoverflow.com/a/56428145/1440785
             val handler = Handler(Looper.getMainLooper())
             handler.postDelayed({
                 Toast
@@ -154,7 +177,7 @@ class DownloadAttachmentWorker(private val context: Context, params: WorkerParam
     }
 
     private fun failed(e: Exception) {
-        Log.w(TAG, "Attachment download failed", e)
+        Log.w(TAG, "Не удалось загрузить вложение")
         save(attachment.copy(progress = ATTACHMENT_PROGRESS_FAILED))
         maybeDeleteFile()
     }
@@ -214,4 +237,6 @@ class DownloadAttachmentWorker(private val context: Context, params: WorkerParam
         private const val BUFFER_SIZE = 8 * 1024
         private const val NOTIFICATION_UPDATE_INTERVAL_MILLIS = 800
     }
+
+    private class NonRetryableDownloadException(message: String) : Exception(message)
 }

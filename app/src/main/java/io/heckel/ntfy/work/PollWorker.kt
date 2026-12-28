@@ -40,9 +40,8 @@ class PollWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
 
             subscriptions.forEach{ subscription ->
                 try {
-                    val newNotifications = poller.poll(subscription)
-                    newNotifications.forEach { notification ->
-                        dispatcher.dispatch(subscription, notification)
+                    poller.poll(subscription) { current, notification ->
+                        dispatcher.dispatch(current, notification)
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed checking messages: ${e.message}", e)

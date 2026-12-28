@@ -71,14 +71,16 @@ object HttpUtil {
     }
 
     fun requestBuilder(url: String, user: User? = null, customHeaders: List<CustomHeader> = emptyList()): Request.Builder {
-        val builder = Request.Builder()
-            .url(url)
-            .addHeader("User-Agent", USER_AGENT)
-        if (user != null) {
-            builder.addHeader("Authorization", Credentials.basic(user.username, user.password, UTF_8))
+        val authorizationHeaders = customHeaders.count { it.name.equals("Authorization", true) }
+        require(authorizationHeaders <= 1 && (user == null || authorizationHeaders == 0)) {
+            "Для сервера задано несколько способов авторизации"
         }
-        customHeaders.forEach { header ->
-            builder.addHeader(header.name, header.value)
+        val builder = Request.Builder().url(url).header("User-Agent", USER_AGENT)
+        customHeaders.forEach { builder.addHeader(it.name, it.value) }
+        if (user != null) {
+            user.validate()
+            val value = if (user.authType == "token") "Bearer ${user.token}" else Credentials.basic(user.username, user.password, UTF_8)
+            builder.header("Authorization", value)
         }
         return builder
     }
@@ -86,7 +88,7 @@ object HttpUtil {
     private suspend fun emptyClientBuilder(context: Context, baseUrl: String): OkHttpClient.Builder {
         return CertUtil
             .getInstance(context)
-            .withTLSConfig(OkHttpClient.Builder(), baseUrl)
+            .withTLSConfig(OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false), baseUrl)
     }
 
     private suspend fun defaultClientBuilder(context: Context, baseUrl: String): OkHttpClient.Builder {

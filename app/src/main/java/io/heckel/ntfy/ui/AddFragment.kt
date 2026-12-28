@@ -13,6 +13,7 @@ import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.fragment.app.DialogFragment
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
@@ -25,8 +26,9 @@ import io.heckel.ntfy.util.CertUtil
 import io.heckel.ntfy.util.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import androidx.core.view.isVisible
-import androidx.core.view.isGone
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import javax.net.ssl.SSLHandshakeException
@@ -38,6 +40,8 @@ class AddFragment : DialogFragment(), TrustedCertificateFragment.TrustedCertific
     private lateinit var subscribeListener: SubscribeListener
     private lateinit var appBaseUrl: String
     private var defaultBaseUrl: String? = null
+    private var subscriptionServerChoice = SubscriptionServerChoice(emptyList())
+    private var subscribeValidationJob: Job? = null
 
     // Continue subscribing even if the permission was denied; servers that are not on the local network work without it
     private val localNetworkPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
@@ -65,6 +69,11 @@ class AddFragment : DialogFragment(), TrustedCertificateFragment.TrustedCertific
 
     // Login page
     private lateinit var loginUsernameText: TextInputEditText
+    private lateinit var loginAuthType: RadioGroup
+    private lateinit var loginUsernameLayout: TextInputLayout
+    private lateinit var loginPasswordLayout: TextInputLayout
+    private lateinit var loginTokenLayout: TextInputLayout
+    private lateinit var loginTokenText: TextInputEditText
     private lateinit var loginPasswordText: TextInputEditText
     private lateinit var loginProgress: ProgressBar
     private lateinit var loginErrorText: TextView
@@ -137,6 +146,11 @@ class AddFragment : DialogFragment(), TrustedCertificateFragment.TrustedCertific
         // Fields for "login page"
         loginUsernameText = view.findViewById(R.id.add_dialog_login_username)
         loginPasswordText = view.findViewById(R.id.add_dialog_login_password)
+        loginAuthType = view.findViewById(R.id.add_dialog_login_auth_type)
+        loginUsernameLayout = view.findViewById(R.id.add_dialog_login_username_layout)
+        loginPasswordLayout = view.findViewById(R.id.add_dialog_login_password_layout)
+        loginTokenLayout = view.findViewById(R.id.add_dialog_login_token_layout)
+        loginTokenText = view.findViewById(R.id.add_dialog_login_token)
         loginProgress = view.findViewById(R.id.add_dialog_login_progress)
         loginErrorText = view.findViewById(R.id.add_dialog_login_error_text)
         loginErrorTextImage = view.findViewById(R.id.add_dialog_login_error_text_image)
@@ -149,20 +163,18 @@ class AddFragment : DialogFragment(), TrustedCertificateFragment.TrustedCertific
             subscribeInstantDeliveryBox.visibility = View.GONE
         }
 
-        // Add baseUrl auto-complete behavior
+        // В списке отображаются публичные адреса всех сохранённых профилей.
         lifecycleScope.launch(Dispatchers.IO) {
-            val baseUrlsRaw = repository.getSubscriptions()
-                .groupBy { it.baseUrl }
-                .map { it.key }
-                .filterNot { it == appBaseUrl }
-            val baseUrls = if (defaultBaseUrl != null) {
-                (baseUrlsRaw.filterNot { it == defaultBaseUrl } + appBaseUrl).sorted()
-            } else {
-                baseUrlsRaw.sorted()
-            }
-            val activity = activity ?: return@launch // We may have pressed "Cancel"
+            val profiles = repository.getServerProfiles()
+            val choices = SubscriptionServerChoice(profiles)
+            val defaultCanonical = repository.getCanonicalBaseUrl(defaultBaseUrl ?: appBaseUrl)
+            val defaultPublicUrl = profiles.firstOrNull { it.canonicalBaseUrl == defaultCanonical }?.publicBaseUrl
+            val activity = activity ?: return@launch // Диалог уже мог быть закрыт.
             activity.runOnUiThread {
-                initBaseUrlDropdown(baseUrls, subscribeBaseUrlText, subscribeBaseUrlLayout)
+                // Единственный пункт заполняет поле и вызывает слушателей уже при инициализации.
+                subscriptionServerChoice = choices
+                subscribeBaseUrlText.hint = defaultPublicUrl ?: defaultBaseUrl ?: appBaseUrl
+                initBaseUrlDropdown(choices.labels, subscribeBaseUrlText, subscribeBaseUrlLayout)
             }
         }
 
@@ -185,6 +197,13 @@ class AddFragment : DialogFragment(), TrustedCertificateFragment.TrustedCertific
         }
         loginUsernameText.addTextChangedListener(loginTextWatcher)
         loginPasswordText.addTextChangedListener(loginTextWatcher)
+        loginTokenText.addTextChangedListener(loginTextWatcher)
+        loginAuthType.setOnCheckedChangeListener { _, _ ->
+            loginPasswordText.text?.clear()
+            loginTokenText.text?.clear()
+            updateLoginAuthFields()
+            validateInputLoginView()
+        }
 
         // Build dialog
         val dialog = Dialog(requireContext(), R.style.Theme_App_FullScreenDialog)
@@ -246,7 +265,7 @@ class AddFragment : DialogFragment(), TrustedCertificateFragment.TrustedCertific
                 } else {
                     if (user != null) {
                         Log.w(TAG, "Access not allowed to topic ${topicUrl(baseUrl, topic)}, but user already exists")
-                        showErrorAndReenableSubscribeView(getString(R.string.add_dialog_login_error_not_authorized, user.username))
+                        showErrorAndReenableSubscribeView(getString(R.string.auth_read_not_authorized))
                     } else {
                         Log.w(TAG, "Access not allowed to topic ${topicUrl(baseUrl, topic)}, showing login dialog")
                         val activity = activity ?: return@launch // We may have pressed "Cancel"
@@ -256,7 +275,7 @@ class AddFragment : DialogFragment(), TrustedCertificateFragment.TrustedCertific
                     }
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Connection to topic failed: ${e.message}", e)
+                Log.w(TAG, "Не удалось проверить доступ к теме")
                 
                 // If this is an SSL certificate error, show the trust cert dialog
                 // Never show the dialog for the app base URL
@@ -264,7 +283,7 @@ class AddFragment : DialogFragment(), TrustedCertificateFragment.TrustedCertific
                     Log.d(TAG, "SSL certificate error detected, attempting to fetch certificate for user review")
                     handleSSLException(baseUrl)
                 } else {
-                    showErrorAndReenableSubscribeView(e.message)
+                    showErrorAndReenableSubscribeView(getString(R.string.auth_connection_failed))
                 }
             }
         }
@@ -338,26 +357,27 @@ class AddFragment : DialogFragment(), TrustedCertificateFragment.TrustedCertific
         loginErrorText.visibility = View.GONE
         loginErrorTextImage.visibility = View.GONE
         enableLoginView(false)
-        val user = User(
-            baseUrl = baseUrl,
-            username = loginUsernameText.text.toString(),
-            password = loginPasswordText.text.toString()
-        )
+        val user = try {
+            createLoginUser(baseUrl)
+        } catch (_: IllegalArgumentException) {
+            showErrorAndReenableLoginView(getString(R.string.auth_invalid_credentials))
+            return
+        }
         lifecycleScope.launch(Dispatchers.IO) {
-            Log.d(TAG, "Checking read access for user ${user.username} to topic ${topicUrl(baseUrl, topic)}")
+            Log.d(TAG, "Проверка права чтения темы")
             try {
                 val authorized = api.checkAuth(baseUrl, topic, user)
                 if (authorized) {
-                    Log.d(TAG, "Access granted for user ${user.username} to topic ${topicUrl(baseUrl, topic)}, adding to database")
+                    Log.d(TAG, "Право чтения подтверждено, сохранение учётных данных")
                     repository.addUser(user)
                     dismissDialog()
                 } else {
-                    Log.w(TAG, "Access not allowed for user ${user.username} to topic ${topicUrl(baseUrl, topic)}")
-                    showErrorAndReenableLoginView(getString(R.string.add_dialog_login_error_not_authorized, user.username))
+                    Log.w(TAG, "Нет права чтения темы")
+                    showErrorAndReenableLoginView(getString(R.string.auth_read_not_authorized))
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Connection to topic failed during login: ${e.message}", e)
-                showErrorAndReenableLoginView(e.message)
+                Log.w(TAG, "Не удалось проверить доступ к теме")
+                showErrorAndReenableLoginView(getString(R.string.auth_connection_failed))
             }
         }
     }
@@ -376,86 +396,98 @@ class AddFragment : DialogFragment(), TrustedCertificateFragment.TrustedCertific
     private fun validateInputSubscribeView() {
         if (!this::actionMenuItem.isInitialized) return // As per crash seen in Google Play
 
-        // Show/hide things: This logic is intentionally kept simple. Do not simplify "just because it's pretty".
-        val instantToggleAllowed = if (!BuildConfig.FIREBASE_AVAILABLE) {
-            false
-        } else if (subscribeUseAnotherServerCheckbox.isChecked && subscribeBaseUrlText.text.toString() == appBaseUrl) {
-            true
-        } else if (!subscribeUseAnotherServerCheckbox.isChecked && defaultBaseUrl == null) {
-            true
-        } else {
-            false
+        val baseUrl = getBaseUrl()
+        val topic = subscribeTopicText.text.toString()
+        val anotherServer = subscribeUseAnotherServerCheckbox.isChecked
+        subscribeUseAnotherServerDescription.isVisible = anotherServer
+        subscribeBaseUrlLayout.isVisible = anotherServer
+        subscribeValidationJob?.cancel()
+        actionMenuItem.isEnabled = false
+        if (!validBaseUrl(baseUrl)) {
+            subscribeInstantDeliveryBox.isVisible = false
+            subscribeInstantDeliveryDescription.isVisible = false
+            subscribeForegroundDescription.isVisible = BuildConfig.FIREBASE_AVAILABLE
+            return
         }
-        if (subscribeUseAnotherServerCheckbox.isChecked) {
-            subscribeUseAnotherServerDescription.visibility = View.VISIBLE
-            subscribeBaseUrlLayout.visibility = View.VISIBLE
-        } else {
-            subscribeUseAnotherServerDescription.visibility = View.GONE
-            subscribeBaseUrlLayout.visibility = View.GONE
-        }
-        if (instantToggleAllowed) {
-            subscribeInstantDeliveryBox.visibility = View.VISIBLE
-            subscribeInstantDeliveryDescription.visibility = if (subscribeInstantDeliveryCheckbox.isChecked) View.VISIBLE else View.GONE
-            subscribeForegroundDescription.visibility = View.GONE
-        } else {
-            subscribeInstantDeliveryBox.visibility = View.GONE
-            subscribeInstantDeliveryDescription.visibility = View.GONE
-            subscribeForegroundDescription.visibility = if (BuildConfig.FIREBASE_AVAILABLE) View.VISIBLE else View.GONE
-        }
-
-        // Enable/disable "Subscribe" button
-        lifecycleScope.launch(Dispatchers.IO) {
-            val baseUrl = getBaseUrl()
-            val topic = subscribeTopicText.text.toString()
-            val subscription = repository.getSubscription(baseUrl, topic)
-
-            activity?.let {
-                it.runOnUiThread {
-                    if (subscription != null || DISALLOWED_TOPICS.contains(topic)) {
-                        actionMenuItem.isEnabled = false
-                    } else if (subscribeUseAnotherServerCheckbox.isChecked) {
-                        actionMenuItem.isEnabled = validTopic(topic) && validUrl(baseUrl)
-                    } else {
-                        actionMenuItem.isEnabled = validTopic(topic)
-                    }
-                }
+        subscribeValidationJob = lifecycleScope.launch {
+            val (canonical, endpoints, subscription) = withContext(Dispatchers.IO) {
+                val canonical = repository.getCanonicalBaseUrl(baseUrl)
+                val endpoints = if (repository.getServerProfiles().any { it.canonicalBaseUrl == canonical }) {
+                    repository.getServerEndpoints(canonical)
+                } else listOf(canonical)
+                Triple(canonical, endpoints, repository.getSubscription(canonical, topic))
             }
+            if (!subscribeView.isVisible) return@launch
+            val instantToggleAllowed = BuildConfig.FIREBASE_AVAILABLE &&
+                canonical == appBaseUrl && endpoints == listOf(appBaseUrl)
+            subscribeInstantDeliveryBox.isVisible = instantToggleAllowed
+            subscribeInstantDeliveryDescription.isVisible = instantToggleAllowed && subscribeInstantDeliveryCheckbox.isChecked
+            subscribeForegroundDescription.isVisible = BuildConfig.FIREBASE_AVAILABLE && !instantToggleAllowed
+            actionMenuItem.isEnabled = subscription == null && topic !in DISALLOWED_TOPICS &&
+                validTopic(topic) && (!anotherServer || validUrl(baseUrl))
         }
+    }
+
+    private fun isTokenLogin() = loginAuthType.checkedRadioButtonId == R.id.add_dialog_login_auth_token
+
+    private fun updateLoginAuthFields() {
+        loginUsernameLayout.isVisible = !isTokenLogin()
+        loginPasswordLayout.isVisible = !isTokenLogin()
+        loginTokenLayout.isVisible = isTokenLogin()
+    }
+
+    private fun createLoginUser(baseUrl: String): User {
+        return if (isTokenLogin()) {
+            User(baseUrl, "", "", "token", loginTokenText.text.toString())
+        } else {
+            User(baseUrl, loginUsernameText.text.toString(), loginPasswordText.text.toString(), "basic", null)
+        }.also { it.validate() }
     }
 
     private fun validateInputLoginView() {
-        if (!this::actionMenuItem.isInitialized || !this::loginUsernameText.isInitialized || !this::loginPasswordText.isInitialized) {
-            return // As per crash seen in Google Play
-        }
-        if (loginUsernameText.isGone) {
-            actionMenuItem.isEnabled = true
-        } else {
-            actionMenuItem.isEnabled = (loginUsernameText.text?.isNotEmpty() ?: false)
-                    && (loginPasswordText.text?.isNotEmpty() ?: false)
-        }
+        if (!this::actionMenuItem.isInitialized || !this::loginTokenText.isInitialized) return
+        val valid = try {
+            createLoginUser(getBaseUrl())
+            true
+        } catch (_: IllegalArgumentException) { false }
+        loginTokenLayout.error = if (isTokenLogin() && loginTokenText.text?.isNotEmpty() == true && !valid) {
+            getString(R.string.auth_invalid_credentials)
+        } else null
+        if (loginView.isVisible) actionMenuItem.isEnabled = valid
     }
 
     private fun dismissDialog() {
-        Log.d(TAG, "Closing dialog and calling onSubscribe handler")
-        val activity = activity?: return // We may have pressed "Cancel"
-        activity.runOnUiThread {
+        lifecycleScope.launch(Dispatchers.Main) {
+            if (!isAdded) return@launch
             val baseUrl = getBaseUrl()
             val topic = subscribeTopicText.text.toString()
-            val instant = !BuildConfig.FIREBASE_AVAILABLE || baseUrl != appBaseUrl || subscribeInstantDeliveryCheckbox.isChecked
-            subscribeListener.onSubscribe(topic, baseUrl, instant)
-            dialog?.dismiss()
+            val instantChecked = subscribeInstantDeliveryCheckbox.isChecked
+            val (canonical, endpoints) = withContext(Dispatchers.IO) {
+                val canonical = repository.getCanonicalBaseUrl(baseUrl)
+                canonical to repository.getServerEndpoints(canonical)
+            }
+            if (!isAdded) return@launch
+            val instant = !BuildConfig.FIREBASE_AVAILABLE || canonical != appBaseUrl ||
+                endpoints != listOf(appBaseUrl) || instantChecked
+            lifecycle.withResumed {
+                if (!isAdded) return@withResumed
+                subscribeListener.onSubscribe(topic, canonical, instant)
+                dismissAllowingStateLoss()
+            }
         }
     }
 
     private fun getBaseUrl(): String {
         return if (subscribeUseAnotherServerCheckbox.isChecked) {
-            subscribeBaseUrlText.text.toString()
+            subscriptionServerChoice.baseUrl(subscribeBaseUrlText.text.toString())
         } else {
             return defaultBaseUrl ?: appBaseUrl
         }
     }
 
     private fun showSubscribeView() {
+        loginPasswordText.text?.clear()
+        loginTokenText.text?.clear()
         resetSubscribeView()
         toolbar.setTitle(R.string.add_dialog_title)
         actionMenuItem.setTitle(R.string.add_dialog_button_subscribe)
@@ -480,9 +512,11 @@ class AddFragment : DialogFragment(), TrustedCertificateFragment.TrustedCertific
         }
         subscribeView.visibility = View.GONE
         loginView.visibility = View.VISIBLE
-        if (loginUsernameText.requestFocus()) {
+        validateInputLoginView()
+        val focusView = if (isTokenLogin()) loginTokenText else loginUsernameText
+        if (focusView.requestFocus()) {
             val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            imm?.showSoftInput(loginUsernameText, InputMethodManager.SHOW_IMPLICIT)
+            imm?.showSoftInput(focusView, InputMethodManager.SHOW_IMPLICIT)
         }
     }
 
@@ -504,11 +538,10 @@ class AddFragment : DialogFragment(), TrustedCertificateFragment.TrustedCertific
     private fun enableLoginView(enable: Boolean) {
         loginUsernameText.isEnabled = enable
         loginPasswordText.isEnabled = enable
-        actionMenuItem.isEnabled = enable
-        if (enable && loginUsernameText.requestFocus()) {
-            val imm = activity?.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            imm?.showSoftInput(loginUsernameText, InputMethodManager.SHOW_IMPLICIT)
-        }
+        loginTokenText.isEnabled = enable
+        for (index in 0 until loginAuthType.childCount) loginAuthType.getChildAt(index).isEnabled = enable
+        actionMenuItem.isEnabled = false
+        if (enable) validateInputLoginView()
     }
 
     private fun resetLoginView() {
@@ -519,6 +552,9 @@ class AddFragment : DialogFragment(), TrustedCertificateFragment.TrustedCertific
         loginUsernameText.text?.clear()
         loginPasswordText.visibility = View.VISIBLE
         loginPasswordText.text?.clear()
+        loginTokenText.text?.clear()
+        loginAuthType.check(R.id.add_dialog_login_auth_basic)
+        updateLoginAuthFields()
         enableLoginView(true)
     }
 

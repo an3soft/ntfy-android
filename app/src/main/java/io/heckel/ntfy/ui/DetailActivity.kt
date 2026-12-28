@@ -497,11 +497,7 @@ class DetailActivity : AppCompatActivity(), NotificationFragment.NotificationSet
                     messageBarPublishButton.isEnabled = true
                     val errorMessage = when (e) {
                         is ApiService.UnauthorizedException -> {
-                            if (e.user != null) {
-                                getString(R.string.detail_test_message_error_unauthorized_user, e.user.username)
-                            } else {
-                                getString(R.string.detail_test_message_error_unauthorized_anon)
-                            }
+                            getString(R.string.detail_test_message_error_unauthorized_anon)
                         }
                         is ApiService.EntityTooLargeException -> {
                             getString(R.string.detail_test_message_error_too_large)
@@ -741,11 +737,7 @@ class DetailActivity : AppCompatActivity(), NotificationFragment.NotificationSet
             } catch (e: Exception) {
                 runOnUiThread {
                     val message = if (e is ApiService.UnauthorizedException) {
-                        if (e.user != null) {
-                            getString(R.string.detail_test_message_error_unauthorized_user, e.user.username)
-                        }  else {
-                            getString(R.string.detail_test_message_error_unauthorized_anon)
-                        }
+                        getString(R.string.detail_test_message_error_unauthorized_anon)
                     } else {
                         getString(R.string.detail_test_message_error, e.message)
                     }
@@ -796,11 +788,12 @@ class DetailActivity : AppCompatActivity(), NotificationFragment.NotificationSet
     }
 
     private fun onCopyUrlClick() {
-        val url = topicUrl(subscriptionBaseUrl, subscriptionTopic)
-        Log.d(TAG, "Copying topic URL $url to clipboard ")
-
-        runOnUiThread {
-            copyToClipboard(this, "topic address", url)
+        lifecycleScope.launch(Dispatchers.IO) {
+            val publicBaseUrl = repository.getServerProfile(subscriptionBaseUrl).publicBaseUrl
+            val url = topicUrl(publicBaseUrl, subscriptionTopic)
+            runOnUiThread {
+                copyToClipboard(this@DetailActivity, "адрес темы", url)
+            }
         }
     }
 

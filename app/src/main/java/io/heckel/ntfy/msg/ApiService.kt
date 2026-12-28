@@ -15,10 +15,8 @@ import io.heckel.ntfy.util.topicUrl
 import io.heckel.ntfy.util.topicUrlAuth
 import io.heckel.ntfy.util.topicUrlJson
 import io.heckel.ntfy.util.topicUrlJsonPoll
-import okhttp3.Call
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
-import okio.BufferedSource
 import java.io.IOException
 import java.net.URLEncoder
 
@@ -26,6 +24,7 @@ class ApiService(private val context: Context) {
     private val repository = Repository.getInstance(context)
     private val gson = Gson()
     private val parser = NotificationParser()
+    private val resolver = ServerResolver(repository)
 
     suspend fun publish(
         baseUrl: String,
@@ -45,7 +44,20 @@ class ApiService(private val context: Context) {
         markdown: Boolean = false,
         onCancelAvailable: ((cancel: () -> Unit) -> Unit)? = null // Called when the HTTP request was started and cancellable (caller can cancel)
     ) {
-        val url = topicUrl(baseUrl, topic)
+        val canonical = repository.getCanonicalBaseUrl(baseUrl)
+        val configuredEndpoints = repository.getServerEndpoints(canonical)
+        val endpoint = repository.getActiveEndpoint(canonical)?.takeIf { it in configuredEndpoints } ?: resolver.read(canonical) { candidate ->
+            // Выбор маршрута до отправки тела: публикацию после неоднозначного ответа не повторяем.
+            val probe = HttpUtil.requestBuilder(candidate).head().build()
+            HttpUtil.defaultClient(context, candidate).newCall(probe).execute().use { response ->
+                if (response.code == 429 || response.code >= 500 || response.code in 300..399) {
+                    throw io.heckel.ntfy.service.EndpointHttpException(response.code)
+                }
+            }
+            candidate
+        }
+        val credentials = user ?: repository.getUser(canonical)
+        val url = topicUrl(endpoint, topic)
         val query = mutableListOf<String>()
         if (priority in ALL_PRIORITIES) {
             query.add("priority=$priority")
@@ -85,16 +97,16 @@ class ApiService(private val context: Context) {
         } else {
             url
         }
-        val customHeaders = repository.getCustomHeaders(baseUrl)
-        val request = HttpUtil.requestBuilder(urlWithQuery, user, customHeaders)
+        val customHeaders = repository.getCustomHeaders(endpoint)
+        val request = HttpUtil.requestBuilder(urlWithQuery, credentials, customHeaders)
             .put(body ?: message.toRequestBody())
             .build()
-        Log.d(TAG, "Publishing to $request")
-        val httpCall = HttpUtil.longCallClient(context, baseUrl).newCall(request)
+        Log.d(TAG, "Отправка публикации на настроенный адрес сервера")
+        val httpCall = HttpUtil.longCallClient(context, endpoint).newCall(request)
         onCancelAvailable?.invoke { httpCall.cancel() } // Notify caller that HTTP request can now be canceled
-        httpCall.execute().use { response ->
+        try { httpCall.execute().use { response ->
             if (response.code == 401 || response.code == 403) {
-                throw UnauthorizedException(user)
+                throw UnauthorizedException(credentials)
             } else if (response.code == 413) {
                 throw EntityTooLargeException()
             } else if (!response.isSuccessful) {
@@ -108,9 +120,11 @@ class ApiService(private val context: Context) {
                 if (apiError?.error != null && apiError.code != null) {
                     throw ApiException(apiError.error, apiError.code)
                 }
-                throw Exception("Unexpected response ${response.code} when publishing to $url")
+                throw Exception("Сервер отклонил публикацию, HTTP ${response.code}")
             }
-            Log.d(TAG, "Successfully published to $url")
+            Log.d(TAG, "Публикация принята сервером")
+        } } catch (_: IOException) {
+            throw IOException("Сервер мог принять сообщение; проверьте историю перед повторной отправкой")
         }
     }
 
@@ -119,71 +133,37 @@ class ApiService(private val context: Context) {
         val baseUrl = subscription.baseUrl
         val topic = subscription.topic
         val sinceVal = subscription.lastNotificationId ?: SINCE_ALL
-        val url = topicUrlJsonPoll(baseUrl, topic, sinceVal)
-        Log.d(TAG, "Polling topic $url")
-
-        val user = repository.getUser(baseUrl)
-        val customHeaders = repository.getCustomHeaders(baseUrl)
-        val request = HttpUtil.requestBuilder(url, user, customHeaders).build()
-        HttpUtil.defaultClient(context, baseUrl).newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw Exception("Unexpected response ${response.code} when polling topic $url")
+        return resolver.read(baseUrl) { endpoint ->
+            val url = topicUrlJsonPoll(endpoint, topic, sinceVal)
+            val user = repository.getUser(baseUrl)
+            val customHeaders = repository.getCustomHeaders(endpoint)
+            val request = HttpUtil.requestBuilder(url, user, customHeaders).build()
+            HttpUtil.defaultClient(context, endpoint).newCall(request).execute().use { response ->
+                if (!response.isSuccessful) throw io.heckel.ntfy.service.EndpointHttpException(response.code)
+                val text = response.body.string().trim()
+                if (text.isEmpty()) emptyList() else text.lines().mapNotNull { line ->
+                    parser.parse(line, subscriptionId = subscriptionId, baseUrl = baseUrl)
+                }
             }
-            val body = response.body.string().trim()
-            if (body.isEmpty()) return emptyList()
-            val notifications = body.lines().mapNotNull { line ->
-                parser.parse(line, subscriptionId = subscriptionId, baseUrl = baseUrl)
-            }
-
-            Log.d(TAG, "Notifications: $notifications")
-            return notifications
         }
-    }
-
-    suspend fun subscribe(
-        baseUrl: String,
-        topics: String,
-        since: String?,
-        user: User?
-    ): Pair<Call, BufferedSource> {
-        val sinceVal = since ?: SINCE_ALL
-        val url = topicUrlJson(baseUrl, topics, sinceVal)
-        Log.d(TAG, "Opening subscription connection to $url")
-        val customHeaders = repository.getCustomHeaders(baseUrl)
-        val request = HttpUtil.requestBuilder(url, user, customHeaders).build()
-        val call = HttpUtil.subscriberClient(context, baseUrl).newCall(request)
-        val response = call.execute()
-        if (!response.isSuccessful) {
-            val code = response.code
-            val message = response.message
-            response.close()
-            if (code == 401 || code == 403) {
-                throw NotAuthorizedException(code, message)
-            }
-            throw IOException("Unexpected response $code when subscribing")
-        }
-        return Pair(call, response.body.source())
     }
 
     suspend fun checkAuth(baseUrl: String, topic: String, user: User?): Boolean {
-        if (user == null) {
-            Log.d(TAG, "Checking anonymous read against ${topicUrl(baseUrl, topic)}")
-        } else {
-            Log.d(TAG, "Checking read access for user ${user.username} against ${topicUrl(baseUrl, topic)}")
-        }
-        val url = topicUrlAuth(baseUrl, topic)
-        val customHeaders = repository.getCustomHeaders(baseUrl)
-        val request = HttpUtil.requestBuilder(url, user, customHeaders).build()
-        HttpUtil.defaultClient(context, baseUrl).newCall(request).execute().use { response ->
-            if (response.isSuccessful) {
-                return true
-            } else if (user == null && response.code == 404) {
-                return true // Special case: Anonymous login to old servers return 404 since /<topic>/auth doesn't exist
-            } else if (response.code == 401 || response.code == 403) { // See server/server.go
-                return false
+        return try { resolver.read(baseUrl) { endpoint ->
+            val customHeaders = repository.getCustomHeaders(endpoint)
+            val request = HttpUtil.requestBuilder(topicUrlAuth(endpoint, topic), user, customHeaders).build()
+            HttpUtil.defaultClient(context, endpoint).newCall(request).execute().use { response ->
+                when {
+                    response.isSuccessful -> true
+                    user == null && customHeaders.none { it.name.equals("Authorization", true) } && response.code == 404 -> true
+                    response.code == 401 || response.code == 403 -> {
+                        throw io.heckel.ntfy.service.NotAuthorizedException(response.code, null)
+                    }
+                    else -> throw io.heckel.ntfy.service.EndpointHttpException(response.code)
+                }
             }
-            throw Exception("Unexpected server response ${response.code}")
         }
+        } catch (_: io.heckel.ntfy.service.NotAuthorizedException) { false }
     }
 
     class UnauthorizedException(val user: User?) : Exception()

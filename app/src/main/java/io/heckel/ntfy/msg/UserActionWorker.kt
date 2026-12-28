@@ -20,7 +20,7 @@ import io.heckel.ntfy.util.Log
 import io.heckel.ntfy.util.copyToClipboard
 import io.heckel.ntfy.util.extractBaseUrl
 import okhttp3.RequestBody.Companion.toRequestBody
-import java.util.Locale
+import kotlinx.coroutines.CancellationException
 
 class UserActionWorker(private val context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     private val notifier = NotificationService(context)
@@ -41,7 +41,7 @@ class UserActionWorker(private val context: Context, params: WorkerParameters) :
         subscription = repository.getSubscription(notification.subscriptionId) ?: return Result.failure()
         action = notification.actions?.first { it.id == actionId } ?: return Result.failure()
 
-        Log.d(TAG, "Executing action $action for notification $notification")
+        Log.d(TAG, "Выполнение действия уведомления")
         try {
             when (action.action) {
                 // ACTION_VIEW is not handled here. It's handled in the NotificationService and DetailAdapter.
@@ -49,11 +49,13 @@ class UserActionWorker(private val context: Context, params: WorkerParameters) :
                 ACTION_HTTP -> performHttpAction(action)
                 ACTION_COPY -> performCopyAction(action)
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Error executing action: ${e.message}", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            Log.w(TAG, "Не удалось выполнить действие уведомления")
             save(action.copy(
                 progress = ACTION_PROGRESS_FAILED,
-                error = context.getString(R.string.notification_popup_user_action_failed, action.label, e.message)
+                error = context.getString(R.string.notification_popup_user_action_failed, action.label, "Ошибка выполнения действия")
             ))
         }
         return Result.success()
@@ -91,7 +93,7 @@ class UserActionWorker(private val context: Context, params: WorkerParameters) :
         val request = builder.build()
         val client = HttpUtil.defaultClient(context, extractBaseUrl(url))
 
-        Log.d(TAG, "Executing HTTP request: ${method.uppercase(Locale.getDefault())} ${action.url}")
+        Log.d(TAG, "Выполнение HTTP-действия уведомления")
         client.newCall(request).execute().use { response ->
             if (response.isSuccessful) {
                 save(action.copy(progress = ACTION_PROGRESS_SUCCESS, error = null))
@@ -102,7 +104,7 @@ class UserActionWorker(private val context: Context, params: WorkerParameters) :
     }
 
     private fun save(newAction: Action) {
-        Log.d(TAG, "Updating action: $newAction")
+        Log.d(TAG, "Обновление состояния действия: ${newAction.progress}")
         val clear = newAction.progress == ACTION_PROGRESS_SUCCESS && action.clear == true
         val newActions = notification.actions?.map { a -> if (a.id == newAction.id) newAction else a }
         val newNotification = notification.copy(actions = newActions)

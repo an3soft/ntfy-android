@@ -35,6 +35,9 @@
             android:localeConfig="@xml/locales_config"
             android:usesCleartextTraffic="true">
 
+        <!-- Пробуждает только существующее ожидание повторного подключения. -->
+        <receiver android:name=".service.RetryWakeupReceiver" android:exported="false" />
+
         <!-- Main activity -->
         <activity
                 android:name=".ui.MainActivity"
