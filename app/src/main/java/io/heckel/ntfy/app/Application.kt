@@ -3,6 +3,7 @@ package io.heckel.ntfy.app
 import android.app.Application
 import android.net.ConnectivityManager
 import android.net.Network
+import androidx.appcompat.app.AppCompatDelegate
 import com.google.android.material.color.DynamicColors
 import io.heckel.ntfy.db.Repository
 import io.heckel.ntfy.service.SubscriberServiceManager
@@ -28,6 +29,8 @@ class Application : Application() {
         if (repository.getDynamicColorsEnabled()) {
             DynamicColors.applyToActivitiesIfAvailable(this)
         }
+        // Применяем сохранённую тему до запуска первого экрана, в том числе при входе из уведомления.
+        AppCompatDelegate.setDefaultNightMode(repository.getDarkMode())
         ioScope.launch {
             repository.ensureServerProfile(getString(io.heckel.ntfy.R.string.app_base_url))
             repository.getDefaultBaseUrl()?.takeIf { it.isNotEmpty() }?.let { repository.ensureServerProfile(it) }
